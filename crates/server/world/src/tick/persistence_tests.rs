@@ -189,7 +189,16 @@ fn a_reconnected_character_is_saved_only_from_the_live_world() {
     world.set_save_backpressure(true);
     world.queue(Command::Disconnect { connection });
     world.tick(now + WALK_INTERVAL);
-    let returning = enter(&mut world, now + WALK_INTERVAL * 2);
+    let returning = super::tests::connection();
+    world.queue(Command::Enter(Entering {
+        connection: returning,
+        version:    ClientVersion::TOL,
+        account:    AccountName("admin".to_owned()),
+        name:       CharacterName("Lord British".to_owned()),
+        access:     AccessLevel::Player,
+        character:  Character::Saved,
+    }));
+    world.tick(now + WALK_INTERVAL * 2);
     assert_eq!(
         world.state.registry.serial_of(world.state.players[&returning]),
         Some(serial)
