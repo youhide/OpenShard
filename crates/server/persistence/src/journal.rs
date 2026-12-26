@@ -61,7 +61,10 @@
 //! paid once, here, instead of being spread across everything that ever mutates
 //! anything.
 
-use std::collections::HashSet;
+use std::collections::{
+    BTreeMap,
+    HashSet,
+};
 
 use openshard_entities::EntityId;
 use openshard_protocol::serial::Serial;
@@ -219,8 +222,8 @@ impl Snapshot {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Journal {
     dirty:            HashSet<EntityId>,
-    kept:             Vec<CharacterRecord>,
-    kept_inventories: Vec<Inventory>,
+    kept:             BTreeMap<Serial, CharacterRecord>,
+    kept_inventories: BTreeMap<Serial, Inventory>,
     removed:          HashSet<u32>,
 }
 
@@ -260,7 +263,9 @@ impl Journal {
     /// Logout is exactly when a save matters most, so the record is taken at the
     /// one moment it can be: before the despawn.
     pub fn keep(&mut self, record: CharacterRecord) {
-        self.kept.push(record);
+        if !self.removed.contains(&record.serial.raw()) {
+            self.kept.insert(record.serial, record);
+        }
     }
 
     /// Record a logging-out character's whole inventory, for the same reason as
@@ -268,7 +273,15 @@ impl Journal {
     /// contained items are unreadable, so they are walked now, before the despawn.
     /// An online character's inventory is walked live at snapshot time instead.
     pub fn keep_inventory(&mut self, inventory: Inventory) {
-        self.kept_inventories.push(inventory);
+        if !self.removed.contains(&inventory.owner.raw()) {
+            self.kept_inventories.insert(inventory.owner, inventory);
+        }
+    }
+
+    /// While a save is deferred, retire dirty handles for entities that no
+    /// longer exist. Their logout records or tombstones are kept separately.
+    pub fn retain_dirty(&mut self, present: impl FnMut(&EntityId) -> bool) {
+        self.dirty.retain(present);
     }
 
     /// Mark a serial as deleted.
@@ -292,6 +305,8 @@ impl Journal {
     /// saved record. The next snapshot carries it in `removed`, and the store
     /// drops the character row and its inventory.
     pub fn forget_serial(&mut self, serial: Serial) {
+        self.kept.remove(&serial);
+        self.kept_inventories.remove(&serial);
         self.removed.insert(serial.raw());
     }
 
@@ -340,13 +355,13 @@ impl Journal {
         // serial is in both: a character that logged out and whose entity was
         // somehow still readable would otherwise be written from the live read,
         // and the live read is the one that is about to be wrong.
-        let mut characters = std::mem::take(&mut self.kept);
+        let mut characters: Vec<_> = std::mem::take(&mut self.kept).into_values().collect();
         characters.extend(self.dirty.drain().filter_map(&mut record));
         let removed = self.removed.drain().collect();
         // Logged-out characters' inventories, captured before their despawn. Online
         // characters' inventories are added live by the caller after the drain —
         // `ground` likewise — because both need to read the still-live world.
-        let inventories = std::mem::take(&mut self.kept_inventories);
+        let inventories = std::mem::take(&mut self.kept_inventories).into_values().collect();
         Some(Snapshot {
             tick,
             schema: SCHEMA_VERSION,
@@ -409,6 +424,41 @@ mod tests {
             guild_candidate: None,
             stat_locks: StatLockRecord::default(),
         }
+    }
+
+    #[test]
+    fn repeated_logouts_hold_only_the_latest_record_and_inventory() {
+        let serial = Serial::new(42).unwrap();
+        let mut journal = Journal::new();
+        for x in 0..100 {
+            journal.keep(character(serial.raw(), x));
+            journal.keep_inventory(Inventory {
+                owner: serial,
+                items: Vec::new(),
+            });
+        }
+        assert_eq!(journal.len(), 1);
+        let snapshot = journal.drain(1, |_| None).unwrap();
+        assert_eq!(snapshot.characters.len(), 1);
+        assert_eq!(snapshot.characters[0].x, 99);
+        assert_eq!(snapshot.inventories.len(), 1);
+        assert_eq!(snapshot.inventories[0].owner, serial);
+    }
+
+    #[test]
+    fn deleting_a_kept_character_removes_the_retained_records() {
+        let serial = Serial::new(42).unwrap();
+        let mut journal = Journal::new();
+        journal.keep(character(serial.raw(), 1));
+        journal.keep_inventory(Inventory {
+            owner: serial,
+            items: Vec::new(),
+        });
+        journal.forget_serial(serial);
+        let snapshot = journal.drain(1, |_| None).unwrap();
+        assert!(snapshot.characters.is_empty());
+        assert!(snapshot.inventories.is_empty());
+        assert_eq!(snapshot.removed, vec![serial.raw()]);
     }
 
     #[test]

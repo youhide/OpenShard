@@ -159,8 +159,7 @@ fn a_staff_save_during_backpressure_keeps_logged_out_inventory_without_periodic_
         .state
         .registry
         .serial_of(world.state.players[&connection])
-        .unwrap()
-        .raw();
+        .unwrap();
     world.set_save_backpressure(true);
     world.queue(Command::Disconnect { connection });
     world.state.save_requested = true;
@@ -205,7 +204,7 @@ fn backpressure_defers_without_draining_logout_or_deletion_records() {
     world.tick(now + WALK_INTERVAL * 20);
     let snapshot = only_snapshot(&mut world).expect("deferred work reaches a fresh snapshot");
     assert!(
-        snapshot.removed.contains(&serial),
+        snapshot.removed.contains(&serial.raw()),
         "the deletion remains durable work"
     );
     assert!(!world.save_deferred());

@@ -203,6 +203,10 @@ impl World {
         if self.save_backpressured {
             self.save_deferred = true;
             self.periodic_deferred |= periodic;
+            // A slow store may outlive many generations of mobile entities.
+            // Keep dirty marks only for live handles, not every past spawn.
+            let registry = &self.state.registry;
+            self.journal.retain_dirty(|entity| registry.serial_of(*entity).is_some());
             return;
         }
         self.take_snapshot();
