@@ -189,7 +189,7 @@ impl ShardMetrics {
         self.0.saves_completed.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The store refused one, and the world will be swept in full next time.
+    /// A save attempt failed; the batch remains outstanding until acknowledged.
     pub fn save_failed(&self) {
         self.0.saves_failed.fetch_add(1, Ordering::Relaxed);
     }
@@ -289,7 +289,7 @@ pub struct Reading {
     pub connections:     u64,
     /// Snapshots the store has answered for, successfully, since boot.
     pub saves_completed: u64,
-    /// Snapshots the store refused. Each one costs a full sweep next time.
+    /// Failed save attempts, including retries of the same snapshot.
     pub saves_failed:    u64,
     /// What the save task owes the disk right now.
     pub backlog:         SaveBacklog,

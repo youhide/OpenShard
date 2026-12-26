@@ -192,9 +192,22 @@ impl World {
         }
     }
 
-    /// Every `save_every` ticks, hand what changed to whoever is collecting.
-    pub(super) fn offer_snapshot(&mut self) {
-        if self.save_every == 0 || !self.state.ticks.is_multiple_of(self.save_every) {
+    /// Coalesce save requests while the shard has no handoff capacity. Do not
+    /// drain the journal: a logged-out character or deletion cannot be recovered
+    /// by sweeping the online world after dropping its snapshot.
+    pub(super) fn offer_snapshot(&mut self, requested: bool) {
+        let periodic = self.save_every != 0 && self.state.ticks.is_multiple_of(self.save_every);
+        if !(requested || periodic || self.save_deferred) {
+            return;
+        }
+        if self.save_backpressured {
+            self.save_deferred = true;
+            self.periodic_deferred |= periodic;
+            // A slow store may outlive many generations of mobile entities.
+            // Keep dirty marks only for live handles, not every past spawn.
+            let registry = &self.state.registry;
+            self.journal
+                .retain_dirty(|entity| registry.serial_of(*entity).is_some());
             return;
         }
         self.take_snapshot();
@@ -240,6 +253,8 @@ impl World {
     /// For shutdown, for a GM save command, and for tests that would rather not
     /// tick four hundred times to see one row.
     pub fn take_snapshot(&mut self) {
+        self.save_deferred = false;
+        self.periodic_deferred = false;
         let ticks = self.state.ticks;
 
         // Start from the journal's logged-out records, their kept inventories, and
@@ -271,16 +286,31 @@ impl World {
         // a complete picture of who is here and what they hold, so nothing of value
         // depends on whether its owner happened to move this tick.
         let online: Vec<EntityId> = self.state.players.values().copied().collect();
+        let mut online_serials = HashSet::new();
+        let mut online_records = Vec::new();
+        let mut online_inventories = Vec::new();
         for entity in online {
             if let Some(record) = Self::record_of(&self.state.registry, entity, self.state.ticks) {
                 let owner = record.serial;
-                snapshot.characters.push(record);
-                snapshot.inventories.push(Inventory {
+                online_serials.insert(owner);
+                online_records.push(record);
+                online_inventories.push(Inventory {
                     owner,
                     items: self.inventory_of(entity),
                 });
             }
         }
+        // A player can log out and back in while a save is deferred. The old
+        // kept inventory must not be written alongside its live replacement:
+        // an item since transferred to another owner could be overwritten.
+        snapshot
+            .characters
+            .retain(|record| !online_serials.contains(&record.serial));
+        snapshot
+            .inventories
+            .retain(|inventory| !online_serials.contains(&inventory.owner));
+        snapshot.characters.extend(online_records);
+        snapshot.inventories.extend(online_inventories);
 
         // The whole ground, every save — decoration excluded (it has its own
         // sweep below). Dropped loot and stray items persist whether or not
