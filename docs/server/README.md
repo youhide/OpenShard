@@ -216,13 +216,13 @@ build their own `tracing` subscriber (`--log` and a jank directive in the
 playground, a `warn` default in `openshard-client-app`), so `RUST_LOG` means one
 thing to the shard's binaries and another to those.
 
-**15. The licence gate is not written and its audit is stale.** Nothing notices
-when a dependency arrives under terms the workspace cannot take; `cargo-deny`
-with a `[licenses]` allow list belongs beside the commands CI already runs. The
-audit that would seed it names `cooked-waker` as arriving through `deno_core`,
-which was deleted with the scripting spike — so it wants re-running before the
-gate is written, and a distributed binary still owes its recipients a third-party
-notices file.
+**15. Release licence notices need packaging and macOS review.** CI checks
+the locked workspace licence expressions with `cargo-deny`; the audit has
+been refreshed. Linux and Windows server notices are reproducibly generated
+and checked in CI, but not yet bundled in published releases. The macOS
+SDK-derivation question raised by upstream objc2 remains unresolved; the
+metadata gate is not a substitute for that review. See the
+[dependency licence audit](evidence/2026-12-26-dependency-licences.md).
 
 ## The documents
 
@@ -268,6 +268,8 @@ notices file.
 - [`evidence/2026-08-24-the-licensing-audit.md`](evidence/2026-08-24-the-licensing-audit.md)
   — the GPL/MIT contradiction, how it was resolved, and the two things it left
   open.
+- [`evidence/2026-12-26-dependency-licences.md`](evidence/2026-12-26-dependency-licences.md)
+  — current dependency gate, notices generation and distribution review.
 - [`evidence/2026-09-03-metrics-and-health.md`](evidence/2026-09-03-metrics-and-health.md)
   — what a shard now publishes about itself, the four decisions that shaped it,
   and the three questions it deliberately refuses to answer.
@@ -276,4 +278,4 @@ notices file.
 
 - [`plans/server/operations/PLAN.md`](../../plans/server/operations/PLAN.md) —
   the operator's stop, plugin lifecycle, the administration API, the dashboard
-  and launcher, and the licence gate.
+  and launcher, and release licence notices.

@@ -1,0 +1,4 @@
+# Server notices only. Unlike the workspace gate, there are no client exceptions.
+# Invoke with the server manifest and an explicit distribution target.
+accepted = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "ISC", "Unicode-3.0", "Zlib"]
+ignore-dev-dependencies = true

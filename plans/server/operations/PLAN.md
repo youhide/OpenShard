@@ -5,8 +5,7 @@ starts, runs, saves and stops correctly, and it now publishes what it measures
 about itself — `GET /metrics` and `GET /health`, off unless an operator names an
 address. What is still missing is every way of *acting* on a shard from outside
 the tick: no way to reach in from another process, no way to schedule a stop, and
-no gate that notices a dependency arriving under terms this workspace cannot
-take.
+no complete packaging of third-party notices across release targets.
 
 What is built is [`docs/server/README.md`](../../../docs/server/README.md). This
 page is only what is not, and the order to take it in.
@@ -54,16 +53,12 @@ otherwise.
       only once it answers something. The map editor is a separate build with a
       plan of its own — [`plans/world/map_editor/PLAN.md`](../../world/map_editor/PLAN.md).
 
-- [ ] **5. A licence gate, and third-party notices on a release.** `cargo-deny`
-      with a `[licenses]` allow list, beside the commands CI already runs.
-
-      **Re-run the audit before writing the list.** The one on file names
-      `cooked-waker` (MPL-2.0) as the tree's only copyleft-only dependency and
-      says it arrives through `deno_core` — which was deleted with the scripting
-      spike, so the finding may no longer exist at all. The record is
-      [`docs/server/evidence/2026-08-24-the-licensing-audit.md`](../../../docs/server/evidence/2026-08-24-the-licensing-audit.md);
-      it also names what a distributed binary still owes its recipients, which is
-      a notices file rather than a lint.
+- [ ] **5. Package third-party notices on a release.** The remaining step
+      is to review the macOS SDK-derivation question and package reviewed
+      target-specific notices and the project's dual licence texts with each
+      binary. Keep client distribution separate: its MPL decoder and font
+      assets have additional obligations. See the
+      [dependency licence audit](../../../docs/server/evidence/2026-12-26-dependency-licences.md).
 
 ## What this plan does not carry
 
