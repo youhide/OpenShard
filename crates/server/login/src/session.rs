@@ -369,6 +369,19 @@ impl LoginServer {
         response
     }
 
+    /// Refuse a login whose password check could not be admitted. No
+    /// credential verdict was made, so do not report a bad password.
+    pub fn verification_unavailable(&self, session: &mut LoginSession) -> Response {
+        session.state = match &session.state {
+            LoginSessionState::VerifyingAccount { .. } => LoginSessionState::LoginDone,
+            LoginSessionState::Game(GameState::Verifying { .. }) => {
+                LoginSessionState::Game(GameState::Refused)
+            }
+            _ => return Response::Close(Reason("no password check was pending")),
+        };
+        Self::denied(session.version, DenyReason::Other)
+    }
+
     /// The `0x82` a refusal goes back as, in this session's dialect. The client
     /// hears one of five codes; the real reason was logged where it was decided —
     /// see [`DenyReason::wire_code`].
@@ -852,6 +865,38 @@ mod tests {
         assert!(matches!(
             server.handle(&mut session, pkt(&login("admin", "hunter2")), now),
             Outcome::Reply(Response::Close(_))
+        ));
+    }
+
+    #[test]
+    fn an_unavailable_password_check_refuses_both_login_stages() {
+        let mut server = server();
+        let now = Instant::now();
+        let mut account = modern_session();
+        assert!(matches!(
+            server.handle(&mut account, pkt(&login("admin", "hunter2")), now),
+            Outcome::Verify(_)
+        ));
+        let refusal = Response::SendThenClose(vec![0x82, DenyReason::Other.wire_code()]);
+        assert_eq!(server.verification_unavailable(&mut account), refusal);
+        assert_eq!(account.account(), None);
+        assert!(matches!(
+            server.resume(&mut account, PasswordVerdict::Matched),
+            Response::Close(_)
+        ));
+
+        let key = relay_key(&mut server, now);
+        let mut game = modern_session();
+        assert!(matches!(
+            server.handle(&mut game, pkt(&game_login(key, "admin")), now),
+            Outcome::Verify(_)
+        ));
+        assert_eq!(server.verification_unavailable(&mut game), refusal);
+        assert!(game.is_game_login(), "game refusal must remain compressed");
+        assert_eq!(game.account(), None);
+        assert!(matches!(
+            server.resume(&mut game, PasswordVerdict::Matched),
+            Response::Close(_)
         ));
     }
 
