@@ -2736,6 +2736,7 @@ dependencies = [
  "openshard-tiles",
  "openshard-uofiles",
  "tokio",
+ "tokio-postgres",
  "toml",
 ]
 

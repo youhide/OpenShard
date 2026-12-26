@@ -23,7 +23,7 @@ announcement — silently, in one line.
 | bytes in flight at the stop | drained, under `DRAIN_ON_STOP` (2 s) |
 | what the player sees | a system line, then the hang-up |
 | a dead shard thread in a test | a failed test, with the shard's own panic payload |
-| "the stop saved the world" | asserted against a reopened SQLite file |
+| "the stop saved the world" | asserted against reopened SQLite and PostgreSQL stores |
 
 ## Decisions
 
@@ -132,29 +132,31 @@ fail are the ones worth trusting:
 - a gate that is stopping serves nobody: no id minted, a closed stream, nothing
   on the channel;
 - a shard thread that panicked fails the test that owned it;
-- and the claim the whole tail exists for — that `run_shard` returns only once
-  the world is on disk — is asserted by reopening a real SQLite file with
-  `persistence.save_seconds = 0`, so the periodic save cannot be what wrote the
-  row.
+- and the claim the whole tail exists for — that a successful `run_shard`
+  stop leaves the world on disk — is asserted by independently reopening
+  SQLite and PostgreSQL with `persistence.save_seconds = 0`, so the periodic
+  save cannot be what wrote the character and world rows.
 - a player's `.shutdown` is ordinary speech and play continues; malformed staff
   input cannot schedule a stop;
 - the countdown takes exactly the requested number of world ticks, emits
   each warning once, and cannot be postponed by a second request;
 - a real GM immediate stop and one-minute Administrator countdown each reach
   the client's configured goodbye before EOF and persist the last acknowledged
-  step to SQLite with periodic saves disabled.
+  step to SQLite with periodic saves disabled;
+- PostgreSQL's external and immediate GM stops reach the same client's
+  goodbye before EOF, then reopen the real store and verify the last
+  acknowledged step and world metadata.
 
-Two things are *not* proved and are named here rather than assumed. The
-force-exit of D2 ends the process, so proving it needs a child process and the
-exit status read — the out-of-process test this repository has otherwise avoided.
-And only SQLite is proved to be saved on a stop: PostgreSQL goes through the same
-`Store` and the same tail with none of it asserted, because there is no server in
-CI.
+One thing is *not* proved and is named here rather than assumed. The force-exit
+of D2 ends the process, so proving it needs a child process and the exit status
+read — the out-of-process test this repository has otherwise avoided.
 
 ## Where the rest of it is
 
 - The stages, the backlog, and the traps each stage found:
   [`evidence/2026-07-31-stopping-a-shard.md`](evidence/2026-07-31-stopping-a-shard.md).
+- The shared SQLite/PostgreSQL fixture and CI database:
+  [`evidence/2026-12-26-postgres-shutdown.md`](evidence/2026-12-26-postgres-shutdown.md).
 - What the client does with the announcement it hears:
   [`client/design_net.md`](../client/design_net.md) → "Stopping is one word, and
   everything hears it".

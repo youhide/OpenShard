@@ -24,6 +24,25 @@ and example targets are not built at all, and a broken test file passes
 cargo check --workspace --all-targets
 ```
 
+### PostgreSQL integration tests
+
+CI starts a disposable PostgreSQL 17 service on the standard runner and sets
+`OPENSHARD_POSTGRES` for the test step. The database storage suite and the
+real shard shutdown tests exercise it. Locally, those PostgreSQL-dependent
+tests skip if the variable is absent.
+
+To run them locally, provide a PostgreSQL URL for a **disposable test database**,
+not a running shard's database. The storage suite resets tables in its default
+schema. The shutdown suite creates, checks and drops its own isolated schema,
+so the role also needs permission to create schemas in the test database.
+The URL must not supply custom connection options because the shutdown test
+sets its own schema search path.
+
+```sh
+OPENSHARD_POSTGRES=postgresql://localhost/openshard_test cargo test -p openshard-persistence --lib
+OPENSHARD_POSTGRES=postgresql://localhost/openshard_test cargo test -p openshard-e2e-shard --test stop_saves
+```
+
 `rustfmt.toml` is deliberately thin — `rust-toolchain.toml` pins stable, and
 stable rustfmt warns once per unstable key and then ignores it, which would make
 `cargo fmt` noisy for everybody. The intended nightly settings sit commented in
