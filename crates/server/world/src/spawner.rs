@@ -176,6 +176,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shipped_spawners_expand_placements_in_order() {
+        let sets = shipped();
+        let creatures = creature_table();
+        assert_eq!(sets.len(), 1);
+        let spawners = &sets[0].spawners;
+        assert_eq!(spawners.len(), PLACEMENTS.len());
+        for (spawner, placement) in spawners.iter().zip(PLACEMENTS) {
+            assert_eq!(spawner.area, placement.area);
+            assert_eq!(spawner.max_count, placement.max_count);
+            assert_eq!(spawner.respawn_delay, placement.respawn_delay);
+            assert_eq!(spawner.id, SpawnerId::PLACEHOLDER);
+            assert_eq!(spawner.next_spawn, WorldTick::ZERO);
+            assert_eq!(spawner.creatures.len(), placement.picks.len());
+            for (creature, &at) in spawner.creatures.iter().zip(placement.picks) {
+                assert_eq!(creature, &creatures[at]);
+            }
+        }
+    }
+
+    #[test]
     fn a_new_spawner_can_spawn_at_once() {
         let area = SpawnArea {
             x:      1,

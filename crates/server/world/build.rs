@@ -420,11 +420,20 @@ fn spawns(text: &str) -> String {
     }
     out.push_str("    ]\n}\n\n");
 
-    out.push_str(SPAWNS_DOC);
-    out.push_str("#[must_use]\npub fn shipped() -> Vec<SpawnSet> {\n");
-    out.push_str("    let c = creature_table();\n    vec![SpawnSet {\n");
-    writeln!(out, "        verb: {:?}.to_owned(),", file.verb).unwrap();
-    out.push_str("        spawners: vec![\n");
+    // Keep placement data in read-only storage and construct spawners one at
+    // a time. A single vec! of thousands of owning expressions gives debug
+    // builds a huge temporary stack frame.
+    out.push_str(
+        r#"struct SpawnPlacement {
+    area: crate::spawner::SpawnArea,
+    picks: &'static [usize],
+    max_count: u16,
+    respawn_delay: u64,
+}
+
+static PLACEMENTS: &[SpawnPlacement] = &[
+"#,
+    );
 
     for spawner in &file.spawners {
         assert!(
@@ -459,27 +468,26 @@ fn spawns(text: &str) -> String {
                         spawner.x, spawner.y
                     )
                 });
-                format!("c[{at}].clone()")
+                at.to_string()
             })
             .collect();
 
-        out.push_str("            crate::spawner::Spawner::new(openshard_state::SpawnerId::PLACEHOLDER,\n");
-        // The placeholder id is overwritten by `register_spawner`.
+        out.push_str("    SpawnPlacement {\n");
         writeln!(
             out,
-            "                crate::spawner::SpawnArea {{ x: {}, y: {}, width: {}, height: {}, \
+            "        area: crate::spawner::SpawnArea {{ x: {}, y: {}, width: {}, height: {}, \
              facet: openshard_protocol::world::Facet({}) }},",
             spawner.x, spawner.y, spawner.width, spawner.height, file.facet
         )
         .unwrap();
         // Wrapped rather than one index per line: these are 8,338 short
         // expressions, and a line each is the file size this table exists to avoid.
-        out.push_str("                vec![");
+        out.push_str("        picks: &[");
         let mut column = 0;
         for (i, pick) in picks.iter().enumerate() {
             if column > 0 && column + pick.len() > 88 {
-                out.push_str("\n                     ");
-                column = 21;
+                out.push_str("\n                 ");
+                column = 17;
             }
             out.push_str(pick);
             column += pick.len();
@@ -489,12 +497,31 @@ fn spawns(text: &str) -> String {
             }
         }
         out.push_str("],\n");
-        writeln!(out, "                {},", spawner.max_count).unwrap();
-        writeln!(out, "                {},", spawner.respawn_delay).unwrap();
-        out.push_str("            ),\n");
+        writeln!(out, "        max_count: {},", spawner.max_count).unwrap();
+        writeln!(out, "        respawn_delay: {},", spawner.respawn_delay).unwrap();
+        out.push_str("    },\n");
     }
 
-    out.push_str("        ],\n    }]\n}\n");
+    out.push_str("];\n\n");
+    out.push_str(SPAWNS_DOC);
+    out.push_str(
+        r#"#[must_use]
+pub fn shipped() -> Vec<SpawnSet> {
+    let c = creature_table();
+    let spawners = PLACEMENTS.iter().map(|placement| {
+        crate::spawner::Spawner::new(
+            openshard_state::SpawnerId::PLACEHOLDER,
+            placement.area,
+            placement.picks.iter().map(|&at| c[at].clone()).collect(),
+            placement.max_count,
+            placement.respawn_delay,
+        )
+    }).collect();
+    vec![SpawnSet {
+"#,
+    );
+    writeln!(out, "        verb: {:?}.to_owned(),", file.verb).unwrap();
+    out.push_str("        spawners,\n    }]\n}\n");
     out
 }
 
