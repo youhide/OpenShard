@@ -43,7 +43,7 @@ belongs in a crate.
 | Sans-io `Connection`: seed handshake, framing, one task per socket, events onto a channel | ✅ shipping | — | the crate's own docs; [`evidence/2026-08-24-the-foundation-phase.md`](evidence/2026-08-24-the-foundation-phase.md) |
 | Sans-io `LoginServer`: `0x80` → `0xA8` → `0xA0` → `0x8C` → `0x91`, one-shot expiring auth keys bound to their account | ✅ shipping | — | [`evidence/2026-08-24-the-gateway-and-login-phase.md`](evidence/2026-08-24-the-gateway-and-login-phase.md) |
 | Store-backed accounts, argon2 PHC hashes, config `[[accounts]]` seeding only what the store has never seen | ✅ shipping | — | the same |
-| argon2 off the loop: the login conversation suspends and the verdict returns on its own arm, bounded by one permit per core | ✅ shipping | the queue behind the permit is unbounded — row 1 | [`design_connection_state.md`](design_connection_state.md) D1 |
+| argon2 off the loop: the login conversation suspends and the verdict returns on its own arm, bounded by one permit per core and a separate outstanding-check limit | ✅ shipping | — | [`design_connection_state.md`](design_connection_state.md) D1 |
 | The connection is a row in the world; the phase is the binary's and only the world moves it | ✅ shipping | two in-between states still unnamed — row 4 | [`design_connection_state.md`](design_connection_state.md) |
 | The character screen answered out of a tick — `0xA9`, `0x00`/`0xF8`, `0x83`, `0x5D` | ✅ shipping | never watched with a real client — row 12 | the same, D5 |
 | One gate instead of thirty: `dispatch_world_packet` is `fn(ClientPacket, ConnectionId) -> Option<Command>` | ✅ shipping | it cannot name what it dropped — row 10 | the same |
@@ -106,13 +106,11 @@ Two crate-wide invariants sit above all of that:
 
 ## What is open, ranked
 
-**1. 🚩 An unauthenticated connection can queue a password check, and nothing
-bounds how many.** The semaphore bounds how many argon2 hashes run *at once* —
-which is the memory bound, and it is the right one — but the rest queue on the
-permit, one Tokio task each, and each holds the `CredentialCheck` it is waiting
-to run. A shard under a login flood therefore holds a task and a password per
-connection the gateway accepted. The bound that is missing is on the number of
-unauthenticated connections with a check outstanding.
+**1. ✅ Password verification admission is bounded.** The verifier accepts one
+outstanding check per hash slot plus 32 more, counting queued, running and
+completed-but-unread checks. Excess checks are refused immediately; the shard
+loop never waits for a permit. The verifier's tests cover saturation and
+recovery, and the shard test checks the refusal on the wire.
 
 **2. 🚩 `save_loop` has no bound and `run_shard` awaits it forever.** The
 force-exit of `design_shutdown.md` D2 is the mitigation and not the fix: it now

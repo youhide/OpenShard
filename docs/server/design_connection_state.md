@@ -49,7 +49,11 @@ The hash does not belong on the shard's **task** either, which is not the same
 statement: it stays in `openshard-login`, where the credentials are, but the
 crate hands it back as work rather than doing it — `LoginServer::handle` returns
 an `Outcome`, and `server::verify` runs it on a blocking task. The loop is what
-must not wait.
+must not wait. Admission is also non-blocking: the verifier accepts at most one
+outstanding check per hash slot plus 32 more, including completed verdicts the
+loop has not read. A full verifier refuses the connection immediately with the
+generic login-denied code; it never enqueues a password or a refusal verdict.
+The hash concurrency remains one per core.
 
 **D2. The world's record of a connection is
 `openshard_state::connection::Connection`.** It is deliberately *not* called a

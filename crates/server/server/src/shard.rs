@@ -1046,11 +1046,17 @@ fn handle_login_packet(
                 // A password to check. It goes to a blocking task and the
                 // connection waits: the login session will accept no other packet
                 // until the verdict lands in `resume_login`. Keeping the
-                // connection is the whole point — dropping it here would be
-                // refusing every login that has not been checked yet.
+                // connection is the whole point, unless the verifier cannot
+                // admit it. In that case refuse it now, without leaving a
+                // credential queued or waiting for a verdict that cannot come.
                 Outcome::Verify(check) => {
-                    verifier.spawn(id, check);
-                    true
+                    if verifier.try_spawn(id, check) {
+                        true
+                    } else {
+                        debug!(%id, "login refused: password verifier is busy");
+                        let response = login.verification_unavailable(&mut session.login);
+                        session.apply(response, id)
+                    }
                 }
             }
         }
@@ -1391,6 +1397,69 @@ mod tests {
         ));
         assert_eq!(world.queued(), 1, "the entry is queued");
         assert!(session.in_world(), "and the gate is open for what follows");
+    }
+
+    #[tokio::test]
+    async fn a_busy_verifier_refuses_the_connection_without_queuing_world_work() {
+        use openshard_gateway::{
+            outbox_channel,
+            version_channel,
+        };
+        use openshard_protocol::identity::{
+            RawAccountName,
+            RawPlaintextPassword,
+        };
+        use openshard_protocol::login::{
+            AccountLogin,
+            DenyReason,
+        };
+
+        let mut login = login_server();
+        let mut world = World::new(openshard_map::grid::Tile::new(1363, 1600));
+        let (verifier, mut verdicts) = Verifier::with_limits(1, 1);
+        let packet = || {
+            LoginStagePacket::AccountLogin(AccountLogin {
+                account:  RawAccountName::new("admin"),
+                password: RawPlaintextPassword::new("hunter2"),
+            })
+        };
+        let (outbox, _wire) = outbox_channel();
+        let (control, _control) = version_channel();
+        let mut first = Session::new(outbox, control);
+        assert!(handle_login_packet(
+            &mut first,
+            &mut login,
+            &mut world,
+            &verifier,
+            packet(),
+            ConnectionId::from_raw(1)
+        ));
+
+        let (outbox, mut wire) = outbox_channel();
+        let (control, _control) = version_channel();
+        let mut refused = Session::new(outbox, control);
+        assert!(
+            !handle_login_packet(
+                &mut refused,
+                &mut login,
+                &mut world,
+                &verifier,
+                packet(),
+                ConnectionId::from_raw(2)
+            ),
+            "refusal closes without waiting for a verdict"
+        );
+        assert_eq!(
+            wire.try_recv().expect("refusal is sent"),
+            vec![0x82, DenyReason::Other.wire_code()]
+        );
+        assert_eq!(refused.login.account(), None);
+        assert_eq!(world.queued(), 0);
+        let answer = verdicts
+            .recv()
+            .await
+            .expect("admitted login receives its verdict");
+        assert_eq!(answer.connection, ConnectionId::from_raw(1));
     }
 
     /// A snapshot worth three rows, built out of removals alone.

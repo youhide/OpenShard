@@ -26,6 +26,7 @@ use openshard_login::{
     CredentialCheck,
     PasswordVerdict,
 };
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::*;
 
@@ -39,25 +40,35 @@ pub(crate) struct Verdict {
     pub(crate) verdict:    PasswordVerdict,
 }
 
+/// A completed check still occupies its admission slot until the shard reads
+/// its answer. This bounds completed-but-unread verdicts as well as tasks.
+#[derive(Debug)]
+struct QueuedVerdict {
+    answer:     Verdict,
+    _admission: OwnedSemaphorePermit,
+}
+
 /// Sender half of the verdict channel, held by the tasks doing the hashing.
 #[derive(Debug, Clone)]
-struct VerdictTx(mpsc::UnboundedSender<Verdict>);
+struct VerdictTx(mpsc::UnboundedSender<QueuedVerdict>);
 
 /// Receiver half of [`VerdictTx`], read by the shard loop's own `select!` arm.
 #[derive(Debug)]
-pub(crate) struct VerdictRx(mpsc::UnboundedReceiver<Verdict>);
+pub(crate) struct VerdictRx(mpsc::UnboundedReceiver<QueuedVerdict>);
 
 impl VerdictRx {
     pub(crate) async fn recv(&mut self) -> Option<Verdict> {
-        self.0.recv().await
+        self.0.recv().await.map(|queued| queued.answer)
     }
 }
 
 /// Hands password checks to blocking tasks and their answers back to the loop.
 pub(crate) struct Verifier {
-    done:    VerdictTx,
-    /// How many hashes may run at once — see [`Verifier::with_permits`].
-    permits: Arc<Semaphore>,
+    done:      VerdictTx,
+    /// How many hashes may run at once — see [`Verifier::with_limits`].
+    permits:   Arc<Semaphore>,
+    /// How many checks may be waiting, running or awaiting consumption.
+    admission: Arc<Semaphore>,
 }
 
 impl Verifier {
@@ -67,7 +78,9 @@ impl Verifier {
         // `available_parallelism` fails only where the count cannot be
         // determined; one at a time is the safe reading of "unknown".
         let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-        Self::with_permits(cores)
+        // Allow a short burst above the number of concurrent hashes, but
+        // never allocate a waiting task without an admission permit.
+        Self::with_limits(cores, cores.saturating_add(32))
     }
 
     /// A verifier that will not run more than `permits` hashes at once.
@@ -80,33 +93,35 @@ impl Verifier {
     /// door this module would otherwise be opening: before it, the loop ran
     /// checks one at a time because it had no choice.
     ///
-    /// One per core is as fast as hashing can go anyway; the rest queue on the
-    /// permit, which costs a task and a few hundred bytes each.
-    fn with_permits(permits: usize) -> (Self, VerdictRx) {
+    /// Admission is a separate bound: it limits the entire outstanding
+    /// workload, including queued verdicts. Hashing still runs one per core.
+    pub(crate) fn with_limits(permits: usize, outstanding: usize) -> (Self, VerdictRx) {
+        assert!(permits > 0 && outstanding >= permits);
         let (tx, rx) = mpsc::unbounded_channel();
         (
             Self {
-                done:    VerdictTx(tx),
-                permits: Arc::new(Semaphore::new(permits)),
+                done:      VerdictTx(tx),
+                permits:   Arc::new(Semaphore::new(permits)),
+                admission: Arc::new(Semaphore::new(outstanding)),
             },
             VerdictRx(rx),
         )
     }
 
-    /// Start one check. Returns immediately; the verdict arrives on the channel.
+    /// Admit a check without waiting. False means the caller must refuse the
+    /// login immediately; no task was spawned and no verdict will follow.
     ///
-    /// A check that cannot be run comes back as [`PasswordVerdict::Rejected`]
-    /// rather than not at all. A connection whose verdict never arrives is a
-    /// client hung on "verifying account" forever — the login session is waiting
-    /// for exactly one thing and will accept nothing else — so the failure has to
-    /// be *an answer*, and the only safe answer about a password nobody checked is
-    /// no.
-    pub(crate) fn spawn(&self, connection: ConnectionId, check: CredentialCheck) {
+    /// Once admitted, its slot stays occupied until the resulting verdict is
+    /// consumed (or the receiver is dropped).
+    #[must_use]
+    pub(crate) fn try_spawn(&self, connection: ConnectionId, check: CredentialCheck) -> bool {
+        let Ok(admission) = Arc::clone(&self.admission).try_acquire_owned() else {
+            return false;
+        };
         let done = self.done.clone();
         let permits = Arc::clone(&self.permits);
         tokio::spawn(async move {
-            // Waiting here is the queueing, and it is where a burst of logins
-            // piles up instead of in the blocking pool's memory.
+            // Admission already succeeded; only bounded work waits here.
             let Ok(_permit) = permits.acquire().await else {
                 // The semaphore is closed: the shard is going away and there is
                 // nobody left to tell.
@@ -119,8 +134,12 @@ impl Verifier {
                     PasswordVerdict::Rejected
                 }
             };
-            let _ = done.0.send(Verdict { connection, verdict });
+            let _ = done.0.send(QueuedVerdict {
+                answer:     Verdict { connection, verdict },
+                _admission: admission,
+            });
         });
+        true
     }
 }
 
@@ -159,7 +178,7 @@ mod tests {
         // reached.
         let (verifier, mut verdicts) = Verifier::new();
         let first = ConnectionId::from_raw(1);
-        verifier.spawn(first, check("hunter2"));
+        assert!(verifier.try_spawn(first, check("hunter2")));
         let answer = verdicts.recv().await.expect("the verifier answers");
         assert_eq!(answer.connection, first);
         assert_eq!(answer.verdict, PasswordVerdict::Matched);
@@ -170,24 +189,56 @@ mod tests {
         // And the other way, so the test above cannot pass on a verifier that says
         // yes to everything.
         let (verifier, mut verdicts) = Verifier::new();
-        verifier.spawn(ConnectionId::from_raw(2), check("wrong"));
+        assert!(verifier.try_spawn(ConnectionId::from_raw(2), check("wrong")));
         let answer = verdicts.recv().await.expect("the verifier answers");
         assert_eq!(answer.verdict, PasswordVerdict::Rejected);
     }
 
     #[tokio::test]
-    async fn every_check_past_the_bound_still_gets_an_answer() {
-        // The permit is a queue, not a cap on how many logins are served. With one
-        // permit, three checks run one after another and all three come back — a
-        // permit held across the wrong await, or dropped before the send, would
-        // strand the clients behind it in a state nothing else can move.
-        let (verifier, mut verdicts) = Verifier::with_permits(1);
+    async fn full_admission_refuses_immediately_and_keeps_unread_verdicts_bounded() {
+        let (verifier, mut verdicts) = Verifier::with_limits(1, 3);
         for raw in 1..=3 {
-            verifier.spawn(ConnectionId::from_raw(raw), check("hunter2"));
+            assert!(verifier.try_spawn(ConnectionId::from_raw(raw), check("hunter2")));
         }
+        assert!(!verifier.try_spawn(ConnectionId::from_raw(4), check("hunter2")));
+
+        // Wait for the hashes to finish without consuming their answers. A
+        // bound only on running/queued tasks would now admit more work.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while verdicts.0.len() != 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every admitted check finishes");
+        assert!(!verifier.try_spawn(ConnectionId::from_raw(5), check("hunter2")));
+
+        let first = verdicts.recv().await.expect("an admitted verdict");
+        assert!(verifier.try_spawn(ConnectionId::from_raw(6), check("hunter2")));
+        let mut received = vec![first.connection];
         for _ in 0..3 {
-            let answer = verdicts.recv().await.expect("every check answers");
+            let answer = verdicts.recv().await.expect("every admitted check answers");
             assert_eq!(answer.verdict, PasswordVerdict::Matched);
+            received.push(answer.connection);
         }
+        assert_eq!(first.verdict, PasswordVerdict::Matched);
+        for raw in [1, 2, 3, 6] {
+            assert!(received.contains(&ConnectionId::from_raw(raw)));
+        }
+        assert!(verdicts.0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_closed_receiver_releases_admission() {
+        let (verifier, verdicts) = Verifier::with_limits(1, 1);
+        drop(verdicts);
+        assert!(verifier.try_spawn(ConnectionId::from_raw(1), check("hunter2")));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while verifier.admission.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a failed verdict send releases its slot");
     }
 }
