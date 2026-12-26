@@ -53,7 +53,7 @@ jobs:
             echo "$RUNNER_TEMP/$base" >> "$GITHUB_PATH"
           }
           install_tool cargo-deny 0.22.3 f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
-          install_tool cargo-about 0.9.3 1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+          install_tool cargo-about 0.9.3 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
 
       - name: Licence gate
         run: cargo deny --locked check licenses
