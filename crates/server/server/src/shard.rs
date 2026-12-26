@@ -6,6 +6,7 @@ use std::sync::atomic::{
 
 use openshard_events::Cursor;
 use openshard_persistence::StoreError;
+use openshard_world::events::ShutdownRequested;
 
 use super::*;
 
@@ -395,22 +396,8 @@ where
 /// a bound worth having and a cadence not worth tuning.
 const KEY_SWEEP: Duration = openshard_login::auth::DEFAULT_TTL;
 
-/// What every player is told when the shard stops.
-///
-/// A constant and not a setting, deliberately: a message nobody can vary is a
-/// string, not a configuration. It becomes config on the day there is an operator
-/// command to schedule a stop and therefore something to vary it *with* —
-/// `plans/server/operations/PLAN.md`.
-///
-/// It says the world is being saved because that is the part a player cares
-/// about: the difference between this and a crash is whether the last half hour
-/// still exists.
-///
-/// `pub` for one reason: the end-to-end test that a stopping shard says this
-/// before it hangs up asserts against the constant rather than a copy of the
-/// string, so changing the wording cannot quietly leave the test passing on text
-/// nobody sends.
-pub const SHUTDOWN_NOTICE: &str = "The shard is shutting down. Your character is being saved.";
+/// Default goodbye; the actual line comes from `server.shutdown_notice`.
+pub const SHUTDOWN_NOTICE: &str = openshard_config::DEFAULT_SHUTDOWN_NOTICE;
 
 /// What players see just before the scheduled world snapshot starts.
 ///
@@ -446,6 +433,8 @@ struct Shard {
     /// Where the shard's own content reads the staff menu's buttons from — the
     /// tree's half of what a pack answers in `onEvent`. See [`content::verb`].
     verbs: Cursor<AdminMenuAction>,
+    /// Reads only the tick's expired operator shutdown, not network input.
+    shutdown_requests: Cursor<ShutdownRequested>,
     /// Where a login's argon2 goes, so that it is not here. See `verify`.
     verifier: Verifier,
     saves: SnapshotTx,
@@ -549,9 +538,19 @@ impl Shard {
     /// Not a tick. The world is not advanced here: it has stopped, and what is
     /// wanted is one packet per player, not another tick of simulation on the
     /// way out.
-    fn announce_shutdown(&mut self) {
-        self.world.announce(SHUTDOWN_NOTICE);
+    fn announce_shutdown(&mut self, notice: &str) {
+        self.world.announce(notice);
         self.flush_outbound();
+    }
+
+    /// Consume the world event after its tick and flush. The existing shutdown
+    /// tail is the only place that hangs up players and saves the world.
+    fn operator_requested_shutdown(&mut self) -> bool {
+        self.world
+            .bus()
+            .read(&mut self.shutdown_requests)
+            .next()
+            .is_some()
     }
 
     /// Hand everything the world has queued to the sessions it is addressed to.
@@ -725,6 +724,7 @@ pub async fn run_shard(
         // Taken here, beside the script's cursors and for the same reason: before
         // the first tick, so a `--seed` verb sent below is read exactly once.
         verbs: world.bus().cursor(),
+        shutdown_requests: world.bus().cursor(),
         // Built after the world is restored for the same reason: the arrivals and
         // departures of the restore are not phase changes for connections that do
         // not exist yet.
@@ -820,6 +820,11 @@ pub async fn run_shard(
                     writes: unwritten.writes() as u64,
                     rows:   unwritten.rows() as u64,
                 });
+                if shard.operator_requested_shutdown() {
+                    info!("operator shutdown requested; saving the world");
+                    shutdown.stop();
+                    break;
+                }
                 // Measured around the tick rather than inside it: the world is
                 // never handed a wall clock, so replay is untouched and a run
                 // with this measurement produces the same world as one without.
@@ -895,7 +900,7 @@ pub async fn run_shard(
     // announcement: `announce` only queues, and anything inserted between these
     // two lines swallows the notice without failing anything — which is why the
     // end-to-end test asserts the *order* and not merely the presence.
-    shard.announce_shutdown();
+    shard.announce_shutdown(&config.server.shutdown_notice);
 
     // The loop is over, so the state it owned goes back to being the two things
     // shutdown needs: the world to sweep, and the channel to send the sweep down.

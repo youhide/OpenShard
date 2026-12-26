@@ -119,6 +119,7 @@ pub fn run(state: &mut WorldState, actor: EntityId, rest: &str) {
         StaffCommand::Sail => sail_boat(state, actor, &args),
         StaffCommand::Admin => crate::admin::open_menu(state, actor),
         StaffCommand::Save => save_world(state, actor),
+        StaffCommand::Shutdown => schedule_shutdown(state, actor, &args),
         StaffCommand::Tile => describe_tile(state, actor),
         StaffCommand::SetLand => set_land(state, actor, &args),
         StaffCommand::AddStatic => add_static(state, actor, &args),
@@ -763,6 +764,28 @@ fn save_world(state: &mut WorldState, actor: EntityId) {
     }
     state.save_requested = true;
     notify(state, actor, "World save requested.");
+}
+
+/// A missing delay or zero asks for a stop at the end of this tick. The tick
+/// owns the schedule, and the shard owns the actual stop.
+fn schedule_shutdown(state: &mut WorldState, actor: EntityId, args: &[&str]) {
+    use crate::events::{
+        ScheduleShutdown,
+        ShutdownMinutes,
+    };
+    let minutes = match args {
+        [] => Some(0),
+        [minutes] => minutes.parse::<u32>().ok(),
+        _ => None,
+    };
+    let Some(minutes) = minutes else {
+        notify(state, actor, "Usage: .shutdown [minutes]");
+        return;
+    };
+    state.bus.send(ScheduleShutdown {
+        actor,
+        delay: ShutdownMinutes(minutes),
+    });
 }
 
 /// Tell the actor where it is standing.

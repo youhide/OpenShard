@@ -244,6 +244,7 @@ mod guilds;
 mod healer;
 mod houses;
 mod motion;
+mod operator_shutdown;
 mod party;
 mod persist;
 mod regions;
@@ -302,6 +303,8 @@ use roster::Roster;
 pub struct World {
     /// The runtime state every gameplay system reads and writes.
     state:               WorldState,
+    /// The process-local staff shutdown schedule; never persisted.
+    shutdown:            operator_shutdown::Countdown,
     /// What has changed since the last save.
     journal:             Journal,
     /// How often to offer a snapshot, in ticks. Zero never saves.
@@ -448,6 +451,7 @@ impl World {
                 start,
                 DEFAULT_SEED,
             ),
+            shutdown:            operator_shutdown::Countdown::default(),
             journal:             Journal::new(),
             save_every:          SAVE_EVERY_TICKS,
             save_backpressured:  false,
@@ -1126,6 +1130,7 @@ impl World {
         // decides. Either way the world never pauses — the snapshot is instant.
         let requested = std::mem::take(&mut self.state.save_requested);
         self.offer_snapshot(requested);
+        self.advance_shutdown();
 
         // Retire the oldest events. Once per tick, after every system, so that
         // "one tick" means the same thing for every event type.

@@ -99,6 +99,8 @@ pub enum StaffCommand {
     Set,
     /// `.setland <tile id> [z]`
     SetLand,
+    /// `.shutdown [minutes]`
+    Shutdown,
     /// `.sight`
     Sight,
     /// `.skill <name> <value>`
@@ -120,7 +122,7 @@ impl StaffCommand {
     ///
     /// An array and not a `Vec`: it is a constant, and the client walks it on
     /// every keystroke while a command is being typed.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Add,
         Self::AddGold,
         Self::AddStatic,
@@ -146,6 +148,7 @@ impl StaffCommand {
         Self::Save,
         Self::Set,
         Self::SetLand,
+        Self::Shutdown,
         Self::Sight,
         Self::Skill,
         Self::Spellbook,
@@ -185,6 +188,7 @@ impl StaffCommand {
             Self::Save => "save",
             Self::Set => "set",
             Self::SetLand => "setland",
+            Self::Shutdown => "shutdown",
             Self::Sight => "sight",
             Self::Skill => "skill",
             Self::Spellbook => "spellbook",
@@ -220,6 +224,7 @@ impl StaffCommand {
             Self::Poison => "<level 0-4>",
             Self::Sail => "<n|ne|e|se|s|sw|w|nw|stop> [fast]",
             Self::Set => "<str|dex|int> <value>",
+            Self::Shutdown => "[minutes]",
             Self::Skill => "<name> <value>",
             Self::Trap => "<magic|explosion|dart|poison> [power]",
             Self::Admin
@@ -271,6 +276,7 @@ impl StaffCommand {
             Self::Save => "save the world now",
             Self::Set => "change one of your stats",
             Self::SetLand => "change the ground under you, for good",
+            Self::Shutdown => "stop the shard now or after a countdown",
             Self::Sight => "click a spot, and say what the ray to it meets",
             Self::Skill => "set one of your skills, in whole points",
             Self::Spellbook => "drop a full spellbook into your pack",
@@ -407,7 +413,7 @@ mod tests {
     /// them would be teaching verbs that do not work.
     #[test]
     fn an_ordinary_player_is_offered_nothing_at_all() {
-        for prefix in ["", "h", "hd", "save", "zzz"] {
+        for prefix in ["", "h", "hd", "save", "shutdown", "zzz"] {
             assert!(
                 StaffCommand::matching(prefix, AccessLevel::Player).is_empty(),
                 "a player was offered something for {prefix:?}"

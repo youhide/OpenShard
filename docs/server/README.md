@@ -52,7 +52,7 @@ belongs in a crate.
 | Boot restore order as a signature: characters → items → mobiles | ✅ shipping | — | the same |
 | One word stops a shard: `SIGTERM` or Ctrl-C, the outbox drained, the player told, the world on disk before `run_shard` returns | ✅ shipping | the save await is unbounded — row 2 | [`design_shutdown.md`](design_shutdown.md) |
 | A tick-pace watchdog: a window behind its declared rate warns, and `[watchdog] tick_behind_windows` of them stops the shard the way Ctrl-C would | ✅ shipping | — | `server/src/pace.rs`'s own docs |
-| An operator's stop from inside the world — a GM command with a countdown | ⬜ not built | [`plans/server/operations/PLAN.md`](../../plans/server/operations/PLAN.md) | the same |
+| An operator's stop from inside the world — GM/admin `.shutdown [minutes]`, deterministic countdown, configurable goodbye | ✅ shipping | — | [`design_shutdown.md`](design_shutdown.md) D4a |
 | A shard publishes itself: `GET /metrics` and `GET /health` on `[metrics] listen`, off unless an operator names an address | ✅ shipping | no authentication, and none intended — row 14 | [`evidence/2026-09-03-metrics-and-health.md`](evidence/2026-09-03-metrics-and-health.md) |
 | One subscriber for every shard binary: `openshard_metrics::logging::install` | ✅ shipping | the client's two binaries still build their own — row 14 | the same |
 | Plugin lifecycle; the REST/JWT admin API | ⬜ not built | `crates/server/plugins` is declared and empty | [`plans/server/operations/PLAN.md`](../../plans/server/operations/PLAN.md) |
@@ -200,9 +200,7 @@ still on file at its logout position — inert, because nothing reads that row i
 the meantime, but it is the "exists versus is played" distinction the roster
 record still cannot spell. Three test loops resolve a verification by hand, three
 copies of the shard's control flow. `DRAIN_ON_STOP` is a constant that belongs
-beside `save_every` in `[persistence]` the day an operator finds it wrong. And
-`Shard::announce_shutdown` is the only caller of `World::announce`, so that seam
-is unproven until a GM broadcast or a scheduled stop is the second.
+beside `save_every` in `[persistence]` the day an operator finds it wrong.
 
 **14. What the new endpoint leaves open, and one of the three is deliberate.**
 The port has **no authentication**, by design: it publishes numbers and nothing
@@ -271,9 +269,11 @@ notices file.
 - [`evidence/2026-09-03-metrics-and-health.md`](evidence/2026-09-03-metrics-and-health.md)
   — what a shard now publishes about itself, the four decisions that shaped it,
   and the three questions it deliberately refuses to answer.
+- [`evidence/2026-12-26-operator-shutdown.md`](evidence/2026-12-26-operator-shutdown.md)
+  — the tick-counted command and its real SQLite shutdown evidence.
 
 **Plans** — what is not built lives outside `docs/`:
 
 - [`plans/server/operations/PLAN.md`](../../plans/server/operations/PLAN.md) —
-  the operator's stop, plugin lifecycle, the administration API, the dashboard
+  plugin lifecycle, the administration API, the dashboard
   and launcher, and the licence gate.
