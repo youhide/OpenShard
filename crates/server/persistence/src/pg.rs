@@ -808,7 +808,7 @@ impl PgStore {
             transaction
                 .execute(
                     "INSERT INTO world (id, clock_minutes, rng_state, guild_high_water, alliance_high_water) \
-                     VALUES (0, $1, $2, $3) \
+                     VALUES (0, $1, $2, $3, $4) \
                      ON CONFLICT (id) DO UPDATE SET clock_minutes = EXCLUDED.clock_minutes, \
                      rng_state = EXCLUDED.rng_state, \
                      guild_high_water = EXCLUDED.guild_high_water, \
@@ -1611,7 +1611,8 @@ mod tests {
         });
         client
             .batch_execute(
-                "DROP TABLE IF EXISTS characters; \
+                "DROP TABLE IF EXISTS items; \
+                 DROP TABLE IF EXISTS characters; \
                  DROP TABLE IF EXISTS accounts; \
                  DROP TABLE IF EXISTS world; \
                  DROP TABLE IF EXISTS meta;",
@@ -1913,6 +1914,90 @@ mod tests {
         assert_eq!(characters.len(), 2);
         assert!(characters.iter().any(|c| c.serial.raw() == 7 && c.x == 4242));
         assert!(characters.iter().any(|c| c.serial.raw() == 8 && c.x == 1234));
+    }
+
+    fn contained(serial: u32, owner: u32, container: u32) -> ItemRecord {
+        ItemRecord {
+            serial:         Serial::new(serial).expect("a valid test serial"),
+            owner:          Some(Serial::new(owner).expect("a valid test serial")),
+            graphic:        0x0EED,
+            hue:            0,
+            kind:           None,
+            material:       None,
+            amount:         1,
+            stackable:      false,
+            container_gump: None,
+            price:          None,
+            name:           None,
+            spellbook:      None,
+            corpse:         None,
+            poison:         None,
+            trap:           None,
+            uses:           None,
+            crafted:        None,
+            rune:           None,
+            runebook:       None,
+            locked_down:    None,
+            addon:          None,
+            loom_phase:     None,
+            affixes:        Vec::new(),
+            location:       ItemLocation::Contained {
+                container: Serial::new(container).expect("a valid test serial"),
+                x:         0,
+                y:         0,
+                grid:      0,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn replaying_an_offline_snapshot_preserves_transfer_deletion_and_world_state() {
+        let _guard = LOCK.lock().await;
+        let Some(store) = fresh().await else {
+            return;
+        };
+        use crate::record::Inventory;
+        let owner1 = Serial::new(1).unwrap();
+        let owner2 = Serial::new(2).unwrap();
+        let item1 = 0x4000_0001;
+        let item2 = 0x4000_0002;
+        store
+            .save(&Snapshot {
+                inventories: vec![Inventory {
+                    owner: owner2,
+                    items: vec![contained(item1, 2, 2), contained(item2, 2, 2)],
+                }],
+                ..snapshot(vec![character(1, 100), character(2, 200)], vec![])
+            })
+            .await
+            .unwrap();
+        let world = WorldRecord {
+            clock_minutes:       800,
+            rng_state:           0xFEDC_BA98_7654_3210,
+            guild_high_water:    13,
+            alliance_high_water: 42,
+        };
+        let logout = Snapshot {
+            inventories: vec![Inventory {
+                owner: owner1,
+                items: vec![contained(item1, 1, 1)],
+            }],
+            world: Some(world),
+            ..snapshot(vec![character(1, 777)], vec![2])
+        };
+        // The first transaction may have committed before its acknowledgement
+        // was lost. Repeating the same batch must have identical effects.
+        store.save(&logout).await.unwrap();
+        store.save(&logout).await.unwrap();
+        let characters = store.characters().await.unwrap();
+        assert_eq!(characters.len(), 1);
+        assert_eq!(characters[0].serial, owner1);
+        assert_eq!(characters[0].x, 777);
+        let items = store.items().await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].serial.raw(), item1);
+        assert_eq!(items[0].owner, Some(owner1));
+        assert_eq!(store.world().await.unwrap(), Some(world));
     }
 
     #[tokio::test]
