@@ -51,6 +51,36 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # Pinned prebuilt Linux tools: no extra Cargo compilation or changes to
+      # Cargo.lock. The checksums are the upstream release digests.
+      - name: Install licence audit tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          install_tool() {
+            local tool="$1" version="$2" sha256="$3"
+            local base="$tool-$version-x86_64-unknown-linux-musl"
+            curl --fail --silent --show-error --location \
+              "https://github.com/EmbarkStudios/$tool/releases/download/$version/$base.tar.gz" \
+              --output "$base.tar.gz"
+            printf '%s  %s\n' "$sha256" "$base.tar.gz" | sha256sum --check
+            tar -xzf "$base.tar.gz"
+            echo "$RUNNER_TEMP/$base" >> "$GITHUB_PATH"
+          }
+          install_tool cargo-deny 0.22.3 f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+          install_tool cargo-about 0.9.3 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+
+      - name: Licence gate
+        run: cargo deny --locked check licenses
+
+      # Reviewable notices for the currently supported Linux/Windows server
+      # targets. macOS has a separate licensing review (see the audit).
+      - name: Generate server notices
+        run: |
+          python3 tools/server_notices.py --target x86_64-unknown-linux-gnu --output "$RUNNER_TEMP/notices-linux.txt"
+          python3 tools/server_notices.py --target x86_64-pc-windows-msvc --output "$RUNNER_TEMP/notices-windows.txt"
+
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
