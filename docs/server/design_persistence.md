@@ -69,10 +69,14 @@ Three rules govern *when*:
 - **Logout uses `Journal::keep`, not `touch`.** A touch is a promise to read the
   entity at the next save, and the entity is about to be despawned. Logout is
   when a save matters most, so the record is taken before the despawn.
-- **A failed write costs a full sweep, not a rollback.** Re-writing the failed
-  snapshot would put everyone back where they were when the write started. The
-  save task signals the loop instead, and the loop calls `World::resweep` so the
-  next save reads the world fresh.
+- **A failed write keeps its snapshot.** A fresh sweep cannot reconstruct a
+  drained logout record or deletion. Store writes are transactional replacements,
+  upserts and deletions, so retrying the identical snapshot before any later
+  snapshot is idempotent even if its commit acknowledgement was lost. Database
+  errors retry after 1, 2, 4, 8, 16 and then at most every 30 seconds; the
+  failed batch counts as unwritten throughout. Schema mismatch or corrupt data
+  stops play and reports shutdown failure rather than claiming the world saved.
+  PostgreSQL reconnects a closed connection before the next save attempt.
 
 `persistence.save_seconds` is the periodic cadence — `0` means only shutdown and
 a staff `.save`. A save never stops the world, so the setting is only how much a

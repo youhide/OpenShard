@@ -836,19 +836,9 @@ impl World {
 
     /// Mark everything as needing saving, whatever the tracking thinks.
     ///
-    /// # This is what a failed save costs
-    ///
-    /// The precise answer is to remember which entities were in the snapshot
-    /// that failed and mark those. The reason not to is that it means the world
-    /// tracking in-flight writes — a map of tick to entities, a message back per
-    /// success, and a leak the first time a store neither succeeds nor fails.
-    /// That is real bookkeeping on the common path to make the rare path cheap.
-    ///
-    /// So the rare path is expensive instead: a save that failed makes the next
-    /// one a full sweep. It is more rows than necessary, it is always correct
-    /// whatever was lost, and it costs nothing at all when nothing goes wrong.
-    ///
-    /// Also for shutdown, where "everything" is the only right answer.
+    /// For an explicit full sweep: this marks live characters, not previously
+    /// drained logout records or removals. Failed snapshots must therefore be
+    /// retained by the save task until they are acknowledged.
     pub fn resweep(&mut self) {
         let characters: Vec<EntityId> = self
             .state
