@@ -302,7 +302,10 @@ mod tests {
             };
             let system = SYSTEMS.iter().find(|def| def.trade == tool.trade);
             let Some(system) = system else {
-                panic!("{graphic:#06X} names the trade {:?}, which no system is", tool.trade);
+                panic!(
+                    "{graphic:#06X} names the trade {:?}, which no system is",
+                    tool.trade
+                );
             };
             assert_eq!(
                 system.skill, tool.skill,
