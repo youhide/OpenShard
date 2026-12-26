@@ -157,16 +157,14 @@ impl World {
                 self.roster
                     .get(account, name)
                     .and_then(StoredCharacter::from_record)
-                    .map_or_else(
-                        || {
-                            ResolvedCharacter {
-                                requested_facet: self.state.default_facet,
-                                saved_serial:    None,
-                                saved_position:  None,
-                                saved_facing:    None,
-                                appearance:      None,
-                                sheet:           None,
-                            }
+                    .map_or(
+                        ResolvedCharacter {
+                            requested_facet: self.state.default_facet,
+                            saved_serial:    None,
+                            saved_position:  None,
+                            saved_facing:    None,
+                            appearance:      None,
+                            sheet:           None,
                         },
                         |stored| {
                             ResolvedCharacter {
