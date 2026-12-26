@@ -158,31 +158,50 @@ impl Default for Reins {
 
 /// Sender half of the tick's outbound-snapshot channel. Only the tick loop in
 /// `run_shard` ever has a snapshot to hand off, so this stays private to the
-/// module rather than a bare `UnboundedSender` some unrelated `Snapshot`
+/// module rather than a bare `Sender` some unrelated `Snapshot`
 /// producer could be handed by mistake.
 ///
 /// It carries the [`Unwritten`] tally because this is the only place a snapshot
 /// enters the queue: counting here rather than at each call site is the same
 /// argument as marking persistence dirty from the event bus — a `queued()`
 /// beside every `send` works, and then one is forgotten.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct SnapshotTx {
-    snapshots: mpsc::UnboundedSender<Snapshot>,
+    snapshots: mpsc::Sender<Snapshot>,
     unwritten: Unwritten,
 }
 
 impl SnapshotTx {
-    // Boxed: a bare `SendError<Snapshot>` carries a whole `Snapshot` by value,
-    // which is the failure case's problem alone — the caller here only ever
-    // checks `is_err()` and never wants that weight on the stack.
-    fn send(&self, snapshot: Snapshot) -> Result<(), Box<mpsc::error::SendError<Snapshot>>> {
+    /// Only this sender produces snapshots, so available capacity cannot
+    /// disappear between the check and the tick's single handoff. A closed
+    /// receiver is not backpressure: let the handoff report its failure.
+    fn backpressured(&self) -> bool {
+        !self.snapshots.is_closed() && self.snapshots.capacity() == 0
+    }
+
+    fn send(&self, snapshot: Snapshot) -> Result<(), Box<mpsc::error::TrySendError<Snapshot>>> {
         // Counted before the send, and only kept if the send took it: a snapshot
         // the channel refused was never handed over, so it is not outstanding
         // work — it is work that went nowhere, and the receiver that would have
         // decremented it is gone.
         let rows = snapshot.len();
         self.unwritten.queued(rows);
-        self.snapshots.send(snapshot).map_err(|error| {
+        self.snapshots.try_send(snapshot).map_err(|error| {
+            self.unwritten.cleared(rows);
+            assert!(
+                !matches!(&error, mpsc::error::TrySendError::Full(_)),
+                "the single snapshot producer must check capacity before ticking"
+            );
+            Box::new(error)
+        })
+    }
+
+    /// With play stopped, wait for room to hand over the last snapshot. Count
+    /// the final sweep even while waiting for room, so a second signal names it.
+    async fn send_final(&self, snapshot: Snapshot) -> Result<(), Box<mpsc::error::SendError<Snapshot>>> {
+        let rows = snapshot.len();
+        self.unwritten.queued(rows);
+        self.snapshots.send(snapshot).await.map_err(|error| {
             self.unwritten.cleared(rows);
             Box::new(error)
         })
@@ -195,7 +214,7 @@ impl SnapshotTx {
 /// one side and down on the other.
 #[derive(Debug)]
 pub(crate) struct SnapshotRx {
-    snapshots: mpsc::UnboundedReceiver<Snapshot>,
+    snapshots: mpsc::Receiver<Snapshot>,
     unwritten: Unwritten,
 }
 
@@ -205,8 +224,12 @@ impl SnapshotRx {
     }
 }
 
+// Keep only two waiting snapshots, plus the one the store is writing.
+// New requests coalesce in the world's journal instead of filling memory.
+const SNAPSHOT_QUEUE_CAPACITY: usize = 2;
+
 fn snapshot_channel(unwritten: Unwritten) -> (SnapshotTx, SnapshotRx) {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(SNAPSHOT_QUEUE_CAPACITY);
     (
         SnapshotTx {
             snapshots: tx,
@@ -229,10 +252,10 @@ enum ShutdownSnapshotHandoff {
     SaveTaskGone { tick: u64, rows: usize },
 }
 
-fn handoff_shutdown_snapshot(saves: &SnapshotTx, snapshot: Snapshot) -> ShutdownSnapshotHandoff {
+async fn handoff_shutdown_snapshot(saves: &SnapshotTx, snapshot: Snapshot) -> ShutdownSnapshotHandoff {
     let tick = snapshot.tick;
     let rows = snapshot.len();
-    match saves.send(snapshot) {
+    match saves.send_final(snapshot).await {
         Ok(()) => ShutdownSnapshotHandoff::Queued,
         Err(_) => ShutdownSnapshotHandoff::SaveTaskGone { tick, rows },
     }
@@ -451,6 +474,8 @@ impl Shard {
     /// Run one tick: advance the world, flush its outbound packets, hand off its
     /// snapshots, and pump the gameplay script.
     fn tick(&mut self) -> TickOutcome {
+        let was_deferred = self.world.save_deferred();
+        self.world.set_save_backpressure(self.saves.backpressured());
         let periodic_save_due = self.world.periodic_save_due_next_tick();
         if periodic_save_due {
             // `announce` only queues the packet. Flush before constructing the
@@ -460,6 +485,9 @@ impl Shard {
             self.flush_outbound();
         }
         self.world.tick(Instant::now());
+        if !was_deferred && self.world.save_deferred() {
+            warn!("save queue full; deferring snapshot until the store catches up");
+        }
         // Before anything is sent: what the world did this tick decides which
         // connections are in it, and a refusal means there is nobody left to send
         // to.
@@ -912,7 +940,7 @@ pub async fn run_shard(
     world.take_snapshot();
     let mut all_snapshots_handed_off = true;
     for snapshot in world.drain_saves() {
-        match handoff_shutdown_snapshot(&saves, snapshot) {
+        match handoff_shutdown_snapshot(&saves, snapshot).await {
             ShutdownSnapshotHandoff::Queued => {}
             ShutdownSnapshotHandoff::SaveTaskGone { tick, rows } => {
                 all_snapshots_handed_off = false;
@@ -1454,6 +1482,31 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_stalled_store_has_bounded_waiting_work_and_shutdown_keeps_its_final_snapshot() {
+        let unwritten = Unwritten::new();
+        let (saves, mut snapshots) = snapshot_channel(unwritten.clone());
+        for tick in 0..SNAPSHOT_QUEUE_CAPACITY {
+            assert!(!saves.backpressured());
+            saves.send(three_rows(tick as u64)).unwrap();
+        }
+        assert!(saves.backpressured());
+        assert_eq!(unwritten.writes(), SNAPSHOT_QUEUE_CAPACITY);
+
+        let final_snapshot = saves.send_final(three_rows(99));
+        tokio::pin!(final_snapshot);
+        tokio::select! {
+            biased;
+            _ = &mut final_snapshot => panic!("the final snapshot must wait for room"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(unwritten.writes(), SNAPSHOT_QUEUE_CAPACITY + 1);
+        assert_eq!(snapshots.recv().await.unwrap().tick, 0);
+        final_snapshot.await.unwrap();
+        assert_eq!(snapshots.recv().await.unwrap().tick, 1);
+        assert_eq!(snapshots.recv().await.unwrap().tick, 99);
+    }
+
     #[test]
     fn a_snapshot_the_channel_refused_is_not_owed_by_anybody() {
         // A send that fails means the save task is gone — it panicked, or the
@@ -1474,18 +1527,18 @@ mod tests {
         assert_eq!(unwritten.rows(), 0);
     }
 
-    #[test]
-    fn shutdown_handoff_says_when_the_save_task_is_gone() {
+    #[tokio::test]
+    async fn shutdown_handoff_says_when_the_save_task_is_gone() {
         let (saves, _snapshots) = snapshot_channel(Unwritten::new());
         assert_eq!(
-            handoff_shutdown_snapshot(&saves, three_rows(1)),
+            handoff_shutdown_snapshot(&saves, three_rows(1)).await,
             ShutdownSnapshotHandoff::Queued
         );
 
         let (saves, snapshots) = snapshot_channel(Unwritten::new());
         drop(snapshots);
         assert_eq!(
-            handoff_shutdown_snapshot(&saves, three_rows(2)),
+            handoff_shutdown_snapshot(&saves, three_rows(2)).await,
             ShutdownSnapshotHandoff::SaveTaskGone { tick: 2, rows: 3 }
         );
     }

@@ -192,9 +192,17 @@ impl World {
         }
     }
 
-    /// Every `save_every` ticks, hand what changed to whoever is collecting.
-    pub(super) fn offer_snapshot(&mut self) {
-        if self.save_every == 0 || !self.state.ticks.is_multiple_of(self.save_every) {
+    /// Coalesce save requests while the shard has no handoff capacity. Do not
+    /// drain the journal: a logged-out character or deletion cannot be recovered
+    /// by sweeping the online world after dropping its snapshot.
+    pub(super) fn offer_snapshot(&mut self, requested: bool) {
+        let periodic = self.save_every != 0 && self.state.ticks.is_multiple_of(self.save_every);
+        if !(requested || periodic || self.save_deferred) {
+            return;
+        }
+        if self.save_backpressured {
+            self.save_deferred = true;
+            self.periodic_deferred |= periodic;
             return;
         }
         self.take_snapshot();
@@ -240,6 +248,8 @@ impl World {
     /// For shutdown, for a GM save command, and for tests that would rather not
     /// tick four hundred times to see one row.
     pub fn take_snapshot(&mut self) {
+        self.save_deferred = false;
+        self.periodic_deferred = false;
         let ticks = self.state.ticks;
 
         // Start from the journal's logged-out records, their kept inventories, and

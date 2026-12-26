@@ -151,6 +151,55 @@ fn deleting_a_character_forgets_its_row_on_the_next_save() {
 }
 
 #[test]
+fn a_staff_save_during_backpressure_keeps_logged_out_inventory_without_periodic_saves() {
+    let mut world = World::new(START).with_save_every(0);
+    let now = Instant::now();
+    let connection = enter(&mut world, now);
+    let serial = world.state.registry.serial_of(world.state.players[&connection]).unwrap().raw();
+    world.set_save_backpressure(true);
+    world.queue(Command::Disconnect { connection });
+    world.state.save_requested = true;
+    world.tick(now + WALK_INTERVAL);
+    assert!(world.save_deferred());
+    assert_eq!(world.drain_saves().count(), 0);
+
+    world.set_save_backpressure(false);
+    world.tick(now + WALK_INTERVAL * 2);
+    let snapshot = only_snapshot(&mut world).expect("the deferred staff save is offered");
+    assert!(snapshot.characters.iter().any(|record| record.serial == serial));
+    assert!(snapshot.inventories.iter().any(|inventory| inventory.owner == serial));
+    assert!(!world.save_deferred());
+}
+
+#[test]
+fn backpressure_defers_without_draining_logout_or_deletion_records() {
+    let mut world = eager();
+    let now = Instant::now();
+    let connection = enter(&mut world, now);
+    let serial = only_snapshot(&mut world).unwrap().characters[0].serial;
+    world.set_save_backpressure(true);
+    world.queue(Command::Disconnect { connection });
+    world.tick(now + WALK_INTERVAL);
+    assert!(world.save_deferred());
+    assert_eq!(world.drain_saves().count(), 0);
+    delete_slot(&mut world, 0, now + WALK_INTERVAL * 2);
+    for tick in 3..20 {
+        world.tick(now + WALK_INTERVAL * tick);
+        assert_eq!(world.drain_saves().count(), 0);
+    }
+
+    // Even if the next cadence is far away, the deferred save is still due.
+    let mut world = world.with_save_every(0);
+    world.set_save_backpressure(false);
+    assert!(world.periodic_save_due_next_tick());
+    world.tick(now + WALK_INTERVAL * 20);
+    let snapshot = only_snapshot(&mut world).expect("deferred work reaches a fresh snapshot");
+    assert!(snapshot.removed.contains(&serial), "the deletion remains durable work");
+    assert!(!world.save_deferred());
+    assert_eq!(world.drain_saves().count(), 0);
+}
+
+#[test]
 fn an_empty_world_offers_nothing() {
     // No transaction just to say a shard is idle. With nobody online and
     // nothing loose on the ground, a save writes nothing and so is skipped.

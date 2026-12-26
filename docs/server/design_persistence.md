@@ -80,6 +80,21 @@ crash may cost. The staff `.save` announces "the world is being saved" the way
 the old shards did, **without** their pause, because a snapshot here is an
 instant memcpy rather than a synchronous walk of the world.
 
+## Backpressure
+
+The shard holds at most two waiting snapshots and one in-flight transaction.
+When the waiting queue is full, it tells the world before each tick to defer
+periodic or staff save requests. The journal is not drained, so logged-out
+characters, inventories and deletions survive; once space becomes available,
+one fresh snapshot covers the accumulated changes. The tick never awaits the
+store. The first deferred request emits a warning; the existing save backlog
+metrics expose outstanding writes and rows.
+
+After play has stopped, shutdown takes the final snapshot regardless of
+backpressure, awaits room in the queue and then joins the save task. A second
+signal still force-exits and names abandoned writes. There is intentionally no
+automatic shutdown timeout.
+
 ## One `Store`, three backends, chosen by what the setting looks like
 
 `Store` is an enum over `MemoryStore`, `SqliteStore` and `PgStore` — an enum and

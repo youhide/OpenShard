@@ -114,7 +114,7 @@ to run. A shard under a login flood therefore holds a task and a password per
 connection the gateway accepted. The bound that is missing is on the number of
 unauthenticated connections with a check outstanding.
 
-**2. 🚩 `save_loop` has no bound and `run_shard` awaits it forever.** The
+**2. 🚩 `run_shard` awaits the save task forever.** The snapshot queue is bounded to two waiting writes plus one in flight; requests coalesce in the journal while it is full. The
 force-exit of `design_shutdown.md` D2 is the mitigation and not the fix: it now
 names what the impatience cost — the writes and the rows the save task had not
 finished — but a store that never answers is still a shard nobody can stop
