@@ -26,6 +26,24 @@ use openshard_protocol::world::{
     Point,
 };
 
+/// A valid staff shutdown command. Only the tick's command dispatcher emits
+/// this event, after the server-authoritative staff gate has accepted speech.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScheduleShutdown {
+    pub actor: EntityId,
+    pub delay: ShutdownMinutes,
+}
+
+/// A delay in whole minutes of simulation time, zero for an immediate stop.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShutdownMinutes(pub u32);
+
+/// A scheduled shutdown has reached its deadline. The shard reads this after
+/// the tick and asks the gateway's existing stop handle to shut down. The world
+/// never owns a stop handle or performs I/O.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ShutdownRequested;
+
 /// A character entered the world.
 ///
 /// The confirmation half of `Command::Enter`, and the only thing that may move a

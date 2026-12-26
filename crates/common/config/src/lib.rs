@@ -1237,14 +1237,26 @@ pub struct ServerConfig {
     /// - On a laptop, `127.0.0.1` is right, and right only for that laptop.
     /// - `0.0.0.0` is never right. See [`ConfigError::AdvertisedUnspecified`].
     pub advertise: SocketAddr,
+
+    /// The final system line sent to every logged-in player before a stop.
+    #[serde(default = "default_shutdown_notice")]
+    pub shutdown_notice: String,
+}
+
+/// Default wording for a graceful stop.
+pub const DEFAULT_SHUTDOWN_NOTICE: &str = "The shard is shutting down. Your character is being saved.";
+
+fn default_shutdown_notice() -> String {
+    DEFAULT_SHUTDOWN_NOTICE.to_owned()
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            name:      "OpenShard".to_owned(),
-            listen:    SocketAddr::from(([0, 0, 0, 0], 2593)),
-            advertise: SocketAddr::from(([127, 0, 0, 1], 2593)),
+            name:            "OpenShard".to_owned(),
+            listen:          SocketAddr::from(([0, 0, 0, 0], 2593)),
+            advertise:       SocketAddr::from(([127, 0, 0, 1], 2593)),
+            shutdown_notice: default_shutdown_notice(),
         }
     }
 }
@@ -1396,6 +1408,8 @@ pub struct AccountConfig {
 
 /// The widest a shard name can be. The 0xA8 field is 32 bytes.
 const MAX_SHARD_NAME: usize = 32;
+/// Keep the goodbye short enough to read before the client closes.
+const MAX_SHUTDOWN_NOTICE_CHARS: usize = 200;
 
 /// The config could not be loaded, or is not usable.
 #[derive(Debug)]
@@ -1446,6 +1460,8 @@ pub enum ConfigError {
         /// How long the name is.
         length: usize,
     },
+    /// The goodbye must fit a single nonempty Latin-1 system line.
+    BadShutdownNotice,
     /// Two accounts share a name.
     DuplicateAccount {
         /// The name that appears twice.
@@ -1599,6 +1615,9 @@ impl fmt::Display for ConfigError {
                  0xA8 packet",
                 )
             }
+            Self::BadShutdownNotice => f.write_str(
+                "server.shutdown_notice must be a nonempty printable Latin-1 line of at most 200 characters",
+            ),
             Self::DuplicateAccount { name } => {
                 write!(
                     f,
@@ -1786,6 +1805,15 @@ fn validate_server(server: &ServerConfig) -> Result<(), ConfigError> {
     let length = server.name.len();
     if length == 0 || length > MAX_SHARD_NAME {
         return Err(ConfigError::BadShardName { length });
+    }
+    if server.shutdown_notice.trim().is_empty()
+        || server.shutdown_notice.chars().count() > MAX_SHUTDOWN_NOTICE_CHARS
+        || server
+            .shutdown_notice
+            .chars()
+            .any(|ch| ch.is_control() || u32::from(ch) > 255)
+    {
+        return Err(ConfigError::BadShutdownNotice);
     }
     Ok(())
 }

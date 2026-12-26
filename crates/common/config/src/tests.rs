@@ -47,6 +47,23 @@ fn accounts_are_optional() {
 }
 
 #[test]
+fn shutdown_notice_defaults_when_omitted_and_can_be_overridden() {
+    assert_eq!(config(MINIMAL).server.shutdown_notice, DEFAULT_SHUTDOWN_NOTICE);
+    let custom = config(&format!(
+        "{MINIMAL}\nshutdown_notice = \"Maintenance: até logo!\""
+    ));
+    assert_eq!(custom.server.shutdown_notice, "Maintenance: até logo!");
+    custom.validate().unwrap();
+    let mut invalid = custom;
+    for notice in ["", "   ", "line\nline", "zero\0byte", "再见"] {
+        invalid.server.shutdown_notice = notice.to_owned();
+        assert!(matches!(invalid.validate(), Err(ConfigError::BadShutdownNotice)));
+    }
+    invalid.server.shutdown_notice = "x".repeat(MAX_SHUTDOWN_NOTICE_CHARS + 1);
+    assert!(matches!(invalid.validate(), Err(ConfigError::BadShutdownNotice)));
+}
+
+#[test]
 fn a_typo_in_a_key_is_an_error_not_a_default() {
     // `deny_unknown_fields` earns its place here: `advertize` quietly
     // falling back to a default is exactly the silent misconfiguration this
