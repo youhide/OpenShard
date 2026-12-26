@@ -206,7 +206,8 @@ impl World {
             // A slow store may outlive many generations of mobile entities.
             // Keep dirty marks only for live handles, not every past spawn.
             let registry = &self.state.registry;
-            self.journal.retain_dirty(|entity| registry.serial_of(*entity).is_some());
+            self.journal
+                .retain_dirty(|entity| registry.serial_of(*entity).is_some());
             return;
         }
         self.take_snapshot();
@@ -302,8 +303,12 @@ impl World {
         // A player can log out and back in while a save is deferred. The old
         // kept inventory must not be written alongside its live replacement:
         // an item since transferred to another owner could be overwritten.
-        snapshot.characters.retain(|record| !online_serials.contains(&record.serial));
-        snapshot.inventories.retain(|inventory| !online_serials.contains(&inventory.owner));
+        snapshot
+            .characters
+            .retain(|record| !online_serials.contains(&record.serial));
+        snapshot
+            .inventories
+            .retain(|inventory| !online_serials.contains(&inventory.owner));
         snapshot.characters.extend(online_records);
         snapshot.inventories.extend(online_inventories);
 
