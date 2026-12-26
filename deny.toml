@@ -1,0 +1,31 @@
+# All workspace roots, all resolved targets, and dev/build dependencies.
+# The project itself remains MIT OR Apache-2.0. See the current licensing audit
+# in docs/server/evidence/ for the rationale and distribution limitations.
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+# Existing client-only font assets and audio decoder. These exceptions are not
+# release approval: client distribution has additional notice/source obligations.
+# A new version, or a different dependency with these terms, needs review.
+exceptions = [
+    { name = "epaint_default_fonts", version = "=0.36.1", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+    { name = "symphonia", version = "=0.5.5", allow = ["MPL-2.0"] },
+    { name = "symphonia-bundle-flac", version = "=0.5.5", allow = ["MPL-2.0"] },
+    { name = "symphonia-bundle-mp3", version = "=0.5.5", allow = ["MPL-2.0"] },
+    { name = "symphonia-codec-pcm", version = "=0.5.5", allow = ["MPL-2.0"] },
+    { name = "symphonia-codec-vorbis", version = "=0.5.5", allow = ["MPL-2.0"] },
+    { name = "symphonia-core", version = "=0.5.5", allow = ["MPL-2.0"] },
+    { name = "symphonia-format-ogg", version = "=0.5.5", allow = ["MPL-2.0"] },
+    { name = "symphonia-format-riff", version = "=0.5.5", allow = ["MPL-2.0"] },
+    { name = "symphonia-metadata", version = "=0.5.5", allow = ["MPL-2.0"] },
+    { name = "symphonia-utils-xiph", version = "=0.5.5", allow = ["MPL-2.0"] },
+]
