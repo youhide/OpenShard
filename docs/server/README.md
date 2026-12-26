@@ -48,7 +48,7 @@ belongs in a crate.
 | The character screen answered out of a tick — `0xA9`, `0x00`/`0xF8`, `0x83`, `0x5D` | ✅ shipping | never watched with a real client — row 12 | the same, D5 |
 | One gate instead of thirty: `dispatch_world_packet` is `fn(ClientPacket, ConnectionId) -> Option<Command>` | ✅ shipping | it cannot name what it dropped — row 10 | the same |
 | Snapshot inside the tick, write outside it; the whole world saved, dirty marks off the event bus | ✅ shipping | — | [`design_persistence.md`](design_persistence.md) |
-| Three backends behind one `Store` enum, picked by what `persistence.database` looks like | ✅ shipping | only SQLite is proved across a stop — row 5 | the same |
+| Three backends behind one `Store` enum, picked by what `persistence.database` looks like | ✅ shipping | SQLite and PostgreSQL are both covered across a stop | the same |
 | Boot restore order as a signature: characters → items → mobiles | ✅ shipping | — | the same |
 | One word stops a shard: `SIGTERM` or Ctrl-C, the outbox drained, the player told, the world on disk before `run_shard` returns | ✅ shipping | the save await is unbounded — row 2 | [`design_shutdown.md`](design_shutdown.md) |
 | A tick-pace watchdog: a window behind its declared rate warns, and `[watchdog] tick_behind_windows` of them stops the shard the way Ctrl-C would | ✅ shipping | — | `server/src/pace.rs`'s own docs |
@@ -81,9 +81,11 @@ What holds today, and what would notice if it stopped:
   written down in one module doc beside the test. It found link 4 half-missing on
   its first run: the socket's read half stayed open, so the world kept a refused
   character standing there.
-- **A stop is asserted, not believed.** `e2e/shard/tests/stop_saves.rs` reopens a
-  real SQLite file with `persistence.save_seconds = 0`, so the periodic save
-  cannot be what wrote the row.
+- **A stop is asserted, not believed.** `e2e/shard/tests/stop_saves.rs` reopens
+  real SQLite and PostgreSQL stores with `persistence.save_seconds = 0`, so
+  the periodic save cannot be what wrote the character or world row. Both the
+  external stop and the GM command are covered on PostgreSQL, using isolated
+  schemas in CI's disposable database.
 - **A shard thread that dies in a test fails that test**, with the shard's own
   panic payload rather than a line about it.
 - **The tick's declared rate is measured against a clock.** `pace.rs` is the one
@@ -137,11 +139,6 @@ optimistically would strand a refused creation in `Entering` with no character �
 so there is a window in which the gate drops an in-world packet from a connection
 that is about to be playing. No client sends one there; the window is real and
 has no name.
-
-**5. Only SQLite is proved to be saved on a stop.** PostgreSQL goes through the
-same `Store` and the same tail with none of it asserted. The test is written
-against the enum and would run against either; what is missing is a server in CI,
-which is a decision about CI.
 
 **6. The force-exit is untested, and structurally hard to test.** The second
 signal ends the process, so proving it takes a child process — the shard binary
@@ -271,6 +268,8 @@ notices file.
   and the three questions it deliberately refuses to answer.
 - [`evidence/2026-12-26-operator-shutdown.md`](evidence/2026-12-26-operator-shutdown.md)
   — the tick-counted command and its real SQLite shutdown evidence.
+- [`evidence/2026-12-26-postgres-shutdown.md`](evidence/2026-12-26-postgres-shutdown.md)
+  — the shared wire-level shutdown fixture and isolated PostgreSQL CI service.
 
 **Plans** — what is not built lives outside `docs/`:
 

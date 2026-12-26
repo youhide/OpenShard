@@ -57,4 +57,7 @@ openshard-uofiles.workspace = true
 # stop_saves.rs` is the only assertion anywhere that a stop actually saved. A
 # dev-dependency because the reading end is a test's, not the playground's.
 openshard-persistence.workspace = true
+# Only the PostgreSQL shutdown fixture needs the raw connection: it owns an
+# isolated test schema, while the shard and independent reader use PgStore.
+tokio-postgres = "0.7"
 tokio = { workspace = true, features = ["full", "test-util"] }
