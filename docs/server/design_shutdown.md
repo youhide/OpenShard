@@ -18,7 +18,7 @@ announcement — silently, in one line.
 
 | | how it behaves |
 |---|---|
-| how a stop is asked for | Ctrl-C or `SIGTERM`; one day a GM command |
+| how a stop is asked for | Ctrl-C, `SIGTERM` or a staff `.shutdown [minutes]` |
 | a save that will not finish | a second signal exits with code 2 and a line naming what was abandoned |
 | bytes in flight at the stop | drained, under `DRAIN_ON_STOP` (2 s) |
 | what the player sees | a system line, then the hang-up |
@@ -80,9 +80,29 @@ already draws `SpokenMessage` from the system serial in system hue, and
 `WorldState::players` and sends one to each. No new packet, no new era question,
 no `Feature::since`.
 
-The text is a constant. A message nobody can vary is a string, not a setting; it
-becomes configuration on the day there is an operator command to schedule a stop
-and therefore something to vary it *with*.
+The final text is configurable in `[server] shutdown_notice`. Existing configs
+without the setting keep the original goodbye. It must be one nonempty
+printable Latin-1 line of at most 200 characters, as this is the existing
+`0x1C` system message, not a new packet.
+
+**D4a. An operator's countdown is simulation time, not a second stop path.**
+An account with GameMaster or Administrator authority may type `.shutdown`
+(or `.shutdown 0`) for an immediate stop, or `.shutdown N` for a delay in
+whole minutes. Staff mode need not be on; the same server-owned authority
+gate as every staff command governs this one. Other accounts' dot-prefixed
+speech does not schedule anything. Invalid, negative, oversized or extra
+arguments produce a private usage reply.
+
+The world stores the deadline as a process-local world tick: 60 times the
+declared ticks per second per minute, never a wall-clock reading. It broadcasts
+the initial delay, then warnings at 15, 5 and 1 minute and at 30, 10 and 5 seconds
+where those thresholds fall inside the countdown. A subsequent staff command
+can bring the deadline forward, but cannot postpone an announced stop. The
+schedule is not persisted across restart. At the deadline, a single
+`ShutdownRequested` event crosses the usual event bus; the shard reads it
+after the tick, calls `Shutdown::stop()` and enters the same goodbye, flush,
+trade cancellation, snapshot and save-task join used by signals. No gateway
+handle or alternate save path enters the world.
 
 **D5. The hang-up is the tick's; the connection's deadline is only a backstop.**
 Both ends can close a connection, and if that is not settled somewhere it will be
@@ -116,6 +136,13 @@ fail are the ones worth trusting:
   the world is on disk — is asserted by reopening a real SQLite file with
   `persistence.save_seconds = 0`, so the periodic save cannot be what wrote the
   row.
+- a player's `.shutdown` is ordinary speech and play continues; malformed staff
+  input cannot schedule a stop;
+- the countdown takes exactly the requested number of world ticks, emits
+  each warning once, and cannot be postponed by a second request;
+- a real GM immediate stop and one-minute Administrator countdown each reach
+  the client's configured goodbye before EOF and persist the last acknowledged
+  step to SQLite with periodic saves disabled.
 
 Two things are *not* proved and are named here rather than assumed. The
 force-exit of D2 ends the process, so proving it needs a child process and the
@@ -131,5 +158,5 @@ CI.
 - What the client does with the announcement it hears:
   [`client/design_net.md`](../client/design_net.md) → "Stopping is one word, and
   everything hears it".
-- What is still open — including the operator's stop from inside the world — is
+- What is still open is
   ranked in [`README.md`](README.md).

@@ -24,6 +24,9 @@ listen = "0.0.0.0:2593"
 #   client over the internet your PUBLIC address, with 2593 forwarded
 advertise = "127.0.0.1:2593"
 
+# The last system line before a graceful shutdown, including a staff .shutdown.
+shutdown_notice = "The shard is shutting down. Your character is being saved."
+
 [world]
 # The client install directory, holding map0LegacyMUL.uop and tiledata.mul.
 #

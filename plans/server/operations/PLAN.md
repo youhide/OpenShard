@@ -3,9 +3,8 @@
 The `server` domain is built as a *shard* and half-built as a *service*. A shard
 starts, runs, saves and stops correctly, and it now publishes what it measures
 about itself — `GET /metrics` and `GET /health`, off unless an operator names an
-address. What is still missing is every way of *acting* on a shard from outside
-the tick: no way to reach in from another process, no way to schedule a stop, and
-no complete packaging of third-party notices across release targets.
+address. What is still missing is a way of *acting* on a shard from another
+process, and complete packaging of third-party notices across release targets.
 
 What is built is [`docs/server/README.md`](../../../docs/server/README.md). This
 page is only what is not, and the order to take it in.
@@ -14,23 +13,6 @@ page is only what is not, and the order to take it in.
 
 Cheapest first, and each one is independent of the others unless it says
 otherwise.
-
-- [ ] **1. An operator's stop, from inside the world.** A GM command that asks
-      for a stop, optionally in N minutes, with the countdown in tick counts and
-      the announcements of [`design_shutdown.md`](../../../docs/server/design_shutdown.md)
-      D4 along the way.
-
-      The sketch, and the constraint that shapes it: the world must not hold the
-      `Shutdown` — nothing writes to the world from outside the tick and the
-      world should not reach outside it either — so the command becomes an event
-      the shard reads after the tick and turns into `Shutdown::stop()`. That is
-      the same shape `report_pace` already uses to stop a shard that has fallen
-      behind, so this is a second caller of an existing seam rather than a second
-      stop path.
-
-      It is also what turns the shutdown notice from a constant into
-      configuration: a message nobody can vary is a string, and this is the first
-      thing that could vary it.
 
 - [ ] **2. Plugin lifecycle, enable and disable.** `crates/server/plugins` is
       declared and empty — the last of the two stub crates, now that

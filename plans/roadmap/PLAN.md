@@ -79,7 +79,7 @@ without cutting the record itself.
 ## Operations
 
 Moved out with the `server` migration: the plugin lifecycle, the administration
-API, the operator's stop and the licence gate are
+API and the licence gate are
 [`plans/server/operations/PLAN.md`](../server/operations/PLAN.md), in the domain
 whose crates they are. Metrics and tracing were on that list and are not any
 more — a shard publishes `GET /metrics` and `GET /health` and the record is
