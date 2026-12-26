@@ -285,16 +285,27 @@ impl World {
         // a complete picture of who is here and what they hold, so nothing of value
         // depends on whether its owner happened to move this tick.
         let online: Vec<EntityId> = self.state.players.values().copied().collect();
+        let mut online_serials = HashSet::new();
+        let mut online_records = Vec::new();
+        let mut online_inventories = Vec::new();
         for entity in online {
             if let Some(record) = Self::record_of(&self.state.registry, entity, self.state.ticks) {
                 let owner = record.serial;
-                snapshot.characters.push(record);
-                snapshot.inventories.push(Inventory {
+                online_serials.insert(owner);
+                online_records.push(record);
+                online_inventories.push(Inventory {
                     owner,
                     items: self.inventory_of(entity),
                 });
             }
         }
+        // A player can log out and back in while a save is deferred. The old
+        // kept inventory must not be written alongside its live replacement:
+        // an item since transferred to another owner could be overwritten.
+        snapshot.characters.retain(|record| !online_serials.contains(&record.serial));
+        snapshot.inventories.retain(|inventory| !online_serials.contains(&inventory.owner));
+        snapshot.characters.extend(online_records);
+        snapshot.inventories.extend(online_inventories);
 
         // The whole ground, every save — decoration excluded (it has its own
         // sweep below). Dropped loot and stray items persist whether or not

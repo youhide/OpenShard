@@ -88,7 +88,9 @@ periodic or staff save requests. The journal is not drained, so logged-out
 characters, inventories and deletions survive; once space becomes available,
 one fresh snapshot covers the accumulated changes. Repeated logouts keep only
 the latest record and inventory per serial, deletions remove stale kept rows,
-and dead entity handles are retired while a request is deferred. The journal
+and dead entity handles are retired while a request is deferred. A reconnected
+character is saved from its live state only, not its obsolete logout copy.
+The journal
 scales with unique outstanding changes, not the number of save requests.
 The tick never awaits the store. The first deferred request emits a warning; the existing save backlog
 metrics expose outstanding writes and rows.

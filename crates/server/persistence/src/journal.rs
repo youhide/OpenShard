@@ -462,6 +462,26 @@ mod tests {
     }
 
     #[test]
+    fn retired_entity_handles_do_not_accumulate_as_dirty_work() {
+        let mut registry = Registry::new();
+        let (retired, _) = registry.spawn_with_serial(SerialKind::Mobile).unwrap();
+        let (live, serial) = registry.spawn_with_serial(SerialKind::Mobile).unwrap();
+        let mut journal = Journal::new();
+        journal.touch(retired);
+        journal.touch(live);
+        registry.despawn(retired);
+        journal.retain_dirty(|entity| registry.serial_of(*entity).is_some());
+        assert_eq!(journal.len(), 1);
+        let snapshot = journal
+            .drain(1, |entity| {
+                assert_eq!(entity, live);
+                Some(character(serial.raw(), 1))
+            })
+            .unwrap();
+        assert_eq!(snapshot.characters.len(), 1);
+    }
+
+    #[test]
     fn a_quiet_world_saves_nothing() {
         // The reason `drain` returns Option. A shard where nobody is doing
         // anything must not queue a transaction every tick just to say so.
