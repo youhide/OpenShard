@@ -301,17 +301,6 @@ pub struct ResourceBar {
     pub max:     HealthPoints,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::HealthPoints;
-
-    #[test]
-    fn health_points_round_trip_without_wire_conversion() {
-        let points = HealthPoints::new(u16::MAX);
-        assert_eq!(points.get(), u16::MAX);
-    }
-}
-
 /// Everything this frame's cursor is over, answered once and carried whole to
 /// every diagnostic consumer rather than unpacked into parallel HUD fields.
 #[derive(Clone)]
@@ -508,4 +497,15 @@ pub struct CompositeTelemetry {
     pub quarantined:       usize,
     /// Most recent block/key/source-owner proof and its safety reason.
     pub latest_quarantine: Option<openshard_client_render::composite::CompositeQuarantine>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HealthPoints;
+
+    #[test]
+    fn health_points_round_trip_without_wire_conversion() {
+        let points = HealthPoints::new(u16::MAX);
+        assert_eq!(points.get(), u16::MAX);
+    }
 }

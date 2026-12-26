@@ -95,355 +95,6 @@ pub struct Placement {
     pub rotation: f32,
 }
 
-#[cfg(test)]
-mod tests {
-    use openshard_protocol::world::Facet;
-
-    use super::*;
-    use crate::radar::{
-        RadarChunkCoord,
-        RadarExtent,
-        RadarLod,
-        RadarRevision,
-        RadarTile,
-    };
-
-    fn chunk(x: u32, y: u32) -> RadarChunk {
-        RadarChunk::new(
-            RadarChunkKey::new(
-                Facet(0),
-                RadarLod::new(0),
-                RadarChunkCoord::new(x, y),
-                RadarRevision(0),
-            ),
-            vec![Color16(0x03e0); usize::from(BASE_CHUNK_TILES).pow(2)],
-        )
-        .expect("a complete chunk")
-    }
-
-    fn region(origin: (u32, u32), extent: (u16, u16)) -> RadarRegion {
-        RadarRegion::new(
-            Facet(0),
-            RadarTile::new(origin.0, origin.1),
-            RadarExtent::new(extent.0, extent.1).expect("a non-empty test region"),
-        )
-    }
-
-    #[test]
-    fn the_radar_budget_and_device_request_name_the_same_page_count() {
-        assert_eq!(
-            RADAR_CHUNK_CACHE_BUDGET / RADAR_CHUNK_PAGE_BYTES,
-            u64::from(RADAR_CHUNK_CACHE_LAYERS)
-        );
-        assert_eq!(RADAR_CHUNK_CACHE_LAYERS, 1024);
-        assert_eq!(radar_chunk_array_layers(2048), RADAR_CHUNK_CACHE_LAYERS);
-        assert_eq!(radar_chunk_array_layers(256), 256);
-    }
-
-    #[test]
-    fn selecting_a_region_splits_at_chunk_edges_without_a_uv_gap() {
-        let west = chunk(0, 0);
-        let east = chunk(1, 0);
-        let region = region((32, 0), (64, 16));
-        let draws = select_region_chunks(
-            region,
-            Placement {
-                origin:   (10.0, 20.0),
-                extent:   (128.0, 32.0),
-                circle:   false,
-                rotation: 0.0,
-            },
-            [&west, &east],
-        );
-
-        assert_eq!(draws.len(), 2);
-        assert_eq!(draws[0].placement.extent.0, 64.0);
-        assert_eq!(
-            draws[0].placement.origin.0 + draws[0].placement.extent.0,
-            draws[1].placement.origin.0
-        );
-        assert_eq!(draws[0].uv.origin.0, 0.5);
-        assert_eq!(draws[0].uv.extent.0, 0.5);
-        assert_eq!(draws[1].uv.origin.0, 0.0);
-        assert_eq!(draws[1].uv.extent.0, 0.5);
-    }
-
-    #[test]
-    fn selecting_a_region_does_not_mix_facets() {
-        let matching = chunk(0, 0);
-        let other_facet = RadarChunk::new(
-            RadarChunkKey::new(
-                Facet(1),
-                RadarLod::new(0),
-                RadarChunkCoord::new(0, 0),
-                RadarRevision(0),
-            ),
-            vec![Color16(0x03e0); usize::from(BASE_CHUNK_TILES).pow(2)],
-        )
-        .unwrap();
-        let draws = select_region_chunks(
-            region((0, 0), (16, 16)),
-            Placement {
-                origin:   (0.0, 0.0),
-                extent:   (16.0, 16.0),
-                circle:   false,
-                rotation: 0.0,
-            },
-            [&matching, &other_facet],
-        );
-        assert_eq!(draws.len(), 1);
-        assert_eq!(draws[0].chunk.key(), matching.key());
-    }
-
-    #[test]
-    fn a_coarse_stand_in_is_placed_by_its_own_lod_and_painted_under_the_fine_one() {
-        // The level-one product covering the four base chunks at the origin: the
-        // same pixel count over twice the ground in each direction.
-        let parent = RadarChunk::new(
-            RadarChunkKey::new(
-                Facet(0),
-                RadarLod::new(1),
-                RadarChunkCoord::new(0, 0),
-                RadarRevision(0),
-            ),
-            vec![Color16(0x03e0); usize::from(BASE_CHUNK_TILES).pow(2)],
-        )
-        .unwrap();
-        let north_west = chunk(0, 0);
-        let side = BASE_CHUNK_TILES * 2;
-        let draws = select_region_chunks(
-            region((0, 0), (side, side)),
-            Placement {
-                origin:   (0.0, 0.0),
-                extent:   (f32::from(side), f32::from(side)),
-                circle:   false,
-                rotation: 0.0,
-            },
-            // Handed in fine-first on purpose: the order drawn is this
-            // function's answer, not its caller's.
-            [&north_west, &parent],
-        );
-
-        assert_eq!(draws.len(), 2);
-        assert_eq!(draws[0].chunk.key().lod(), 1, "the stand-in is painted first");
-        assert_eq!(
-            draws[0].placement.extent,
-            (f32::from(side), f32::from(side)),
-            "and it covers all four children's ground, not one chunk's",
-        );
-        assert_eq!(draws[0].uv.extent, (1.0, 1.0), "all of its own pixels");
-        assert_eq!(draws[1].chunk.key().lod(), 0, "the exact product paints over it");
-        assert_eq!(
-            draws[1].placement.extent,
-            (f32::from(BASE_CHUNK_TILES), f32::from(BASE_CHUNK_TILES)),
-        );
-    }
-
-    #[test]
-    fn one_product_is_one_draw_however_many_requests_fell_back_to_it() {
-        let parent = RadarChunk::new(
-            RadarChunkKey::new(
-                Facet(0),
-                RadarLod::new(1),
-                RadarChunkCoord::new(0, 0),
-                RadarRevision(0),
-            ),
-            vec![Color16(0x03e0); usize::from(BASE_CHUNK_TILES).pow(2)],
-        )
-        .unwrap();
-        let side = BASE_CHUNK_TILES * 2;
-        let draws = select_region_chunks(
-            region((0, 0), (side, side)),
-            Placement {
-                origin:   (0.0, 0.0),
-                extent:   (f32::from(side), f32::from(side)),
-                circle:   false,
-                rotation: 0.0,
-            },
-            // What four base-chunk requests all falling back to one ancestor
-            // hand in — the same product, four times.
-            [&parent, &parent, &parent, &parent],
-        );
-        assert_eq!(draws.len(), 1);
-    }
-
-    #[test]
-    fn over_capacity_keeps_the_draws_nearest_the_windows_centre_not_the_northmost() {
-        let north = chunk(0, 0);
-        let south = chunk(0, 1);
-        let at = Placement {
-            origin:   (0.0, 0.0),
-            extent:   (100.0, 100.0),
-            circle:   false,
-            rotation: 0.0,
-        };
-        let uv = ChunkUv {
-            origin: (0.0, 0.0),
-            extent: (1.0, 1.0),
-        };
-        // Centre is (50, 50). The north chunk is farther from it than the south
-        // one — a raster-order truncation would keep north regardless, since it
-        // sorts first; distance from centre must keep south instead.
-        let far_north = RadarChunkDraw {
-            chunk: &north,
-            placement: Placement {
-                origin:   (50.0, 10.0),
-                extent:   (0.0, 0.0),
-                circle:   false,
-                rotation: 0.0,
-            },
-            uv,
-        };
-        let near_south = RadarChunkDraw {
-            chunk: &south,
-            placement: Placement {
-                origin:   (50.0, 60.0),
-                extent:   (0.0, 0.0),
-                circle:   false,
-                rotation: 0.0,
-            },
-            uv,
-        };
-
-        let kept = cap_draws_by_distance(vec![far_north, near_south], 1, at);
-
-        assert_eq!(kept.len(), 1);
-        assert_eq!(
-            kept[0].chunk.key(),
-            south.key(),
-            "distance from the window's own centre decides, not raster order"
-        );
-    }
-
-    #[test]
-    fn capping_restores_paint_order_among_the_survivors() {
-        let far = chunk(9, 9);
-        let fine = chunk(0, 0);
-        let ancestor = RadarChunk::new(
-            RadarChunkKey::new(
-                Facet(0),
-                RadarLod::new(1),
-                RadarChunkCoord::new(0, 0),
-                RadarRevision(0),
-            ),
-            vec![Color16(0x03e0); usize::from(BASE_CHUNK_TILES).pow(2)],
-        )
-        .unwrap();
-        let at = Placement {
-            origin:   (0.0, 0.0),
-            extent:   (100.0, 100.0),
-            circle:   false,
-            rotation: 0.0,
-        };
-        let uv = ChunkUv {
-            origin: (0.0, 0.0),
-            extent: (1.0, 1.0),
-        };
-        let placement_at = |x: f32, y: f32| {
-            Placement {
-                origin:   (x, y),
-                extent:   (0.0, 0.0),
-                circle:   false,
-                rotation: 0.0,
-            }
-        };
-        // Fed in fine-first and with the ancestor's placement, not its LOD,
-        // making it the *second*-nearest of the three: only distance decides
-        // who is dropped, and paint order has to be restored afterwards.
-        let draws = vec![
-            RadarChunkDraw {
-                chunk: &fine,
-                placement: placement_at(49.0, 49.0),
-                uv,
-            },
-            RadarChunkDraw {
-                chunk: &far,
-                placement: placement_at(1000.0, 1000.0),
-                uv,
-            },
-            RadarChunkDraw {
-                chunk: &ancestor,
-                placement: placement_at(50.0, 50.0),
-                uv,
-            },
-        ];
-
-        let kept = cap_draws_by_distance(draws, 2, at);
-
-        assert_eq!(kept.len(), 2);
-        assert!(
-            kept.iter().all(|draw| draw.chunk.key() != far.key()),
-            "the far chunk is what the budget should drop"
-        );
-        assert_eq!(
-            kept[0].chunk.key(),
-            ancestor.key(),
-            "paint order is restored on the survivors: the coarse stand-in still paints first"
-        );
-        assert_eq!(kept[1].chunk.key(), fine.key());
-    }
-
-    /// A region of `side` tiles drawn at `magnify` window pixels a tile.
-    fn window(side: u16, magnify: f32) -> (RadarRegion, Placement) {
-        (
-            region((100, 100), (side, side)),
-            Placement {
-                origin:   (10.0, 20.0),
-                extent:   (f32::from(side) * magnify, f32::from(side) * magnify),
-                circle:   false,
-                rotation: 0.0,
-            },
-        )
-    }
-
-    #[test]
-    fn a_marker_is_a_cross_of_tile_sized_quads_where_the_body_stands() {
-        let (region, at) = window(16, 2.0);
-        let marker = RadarMarker {
-            tile:  RadarTile::new(104, 108),
-            color: Color16(0x7FFF),
-        };
-        let quads = select_marker_quads(region, at, [&marker]);
-
-        assert_eq!(quads.len(), MARKER_ARMS.len(), "every arm is on the map");
-        // The centre arm comes first, and it is the tile itself: four tiles east
-        // and eight south of the region's corner, at two window pixels a tile.
-        assert_eq!(quads[0].0.origin, (10.0 + 8.0, 20.0 + 16.0));
-        assert_eq!(
-            quads[0].0.extent,
-            (2.0, 2.0),
-            "a marker pixel is a tile, so it keeps its size as the window is magnified"
-        );
-        assert!(quads.iter().all(|(_, color)| *color == marker.color));
-    }
-
-    #[test]
-    fn a_markers_arms_are_dropped_at_the_regions_edge_rather_than_clamped_onto_it() {
-        let (region, at) = window(16, 1.0);
-        // The region's own north-west tile: the west and north arms are outside
-        // the window, and drawing them at the edge would put the cross's centre
-        // one tile from where the body actually is.
-        let corner = RadarMarker {
-            tile:  RadarTile::new(100, 100),
-            color: Color16(0x7FFF),
-        };
-        let quads = select_marker_quads(region, at, [&corner]);
-        assert_eq!(quads.len(), 3);
-        assert!(quads.iter().all(|(placement, _)| {
-            placement.origin.0 >= at.origin.0 && placement.origin.1 >= at.origin.1
-        }));
-
-        let outside = RadarMarker {
-            tile:  RadarTile::new(200, 200),
-            color: Color16(0x7FFF),
-        };
-        assert!(
-            select_marker_quads(region, at, [&outside]).is_empty(),
-            "a body off the shown rectangle has no marker at all, not one at its edge"
-        );
-    }
-}
-
 /// A rectangle in a resident chunk texture, expressed as normalised UVs.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ChunkUv {
@@ -1528,4 +1179,353 @@ fn radar_instance_buffer(device: &wgpu::Device, label: &'static str, size: u64) 
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use openshard_protocol::world::Facet;
+
+    use super::*;
+    use crate::radar::{
+        RadarChunkCoord,
+        RadarExtent,
+        RadarLod,
+        RadarRevision,
+        RadarTile,
+    };
+
+    fn chunk(x: u32, y: u32) -> RadarChunk {
+        RadarChunk::new(
+            RadarChunkKey::new(
+                Facet(0),
+                RadarLod::new(0),
+                RadarChunkCoord::new(x, y),
+                RadarRevision(0),
+            ),
+            vec![Color16(0x03e0); usize::from(BASE_CHUNK_TILES).pow(2)],
+        )
+        .expect("a complete chunk")
+    }
+
+    fn region(origin: (u32, u32), extent: (u16, u16)) -> RadarRegion {
+        RadarRegion::new(
+            Facet(0),
+            RadarTile::new(origin.0, origin.1),
+            RadarExtent::new(extent.0, extent.1).expect("a non-empty test region"),
+        )
+    }
+
+    #[test]
+    fn the_radar_budget_and_device_request_name_the_same_page_count() {
+        assert_eq!(
+            RADAR_CHUNK_CACHE_BUDGET / RADAR_CHUNK_PAGE_BYTES,
+            u64::from(RADAR_CHUNK_CACHE_LAYERS)
+        );
+        assert_eq!(RADAR_CHUNK_CACHE_LAYERS, 1024);
+        assert_eq!(radar_chunk_array_layers(2048), RADAR_CHUNK_CACHE_LAYERS);
+        assert_eq!(radar_chunk_array_layers(256), 256);
+    }
+
+    #[test]
+    fn selecting_a_region_splits_at_chunk_edges_without_a_uv_gap() {
+        let west = chunk(0, 0);
+        let east = chunk(1, 0);
+        let region = region((32, 0), (64, 16));
+        let draws = select_region_chunks(
+            region,
+            Placement {
+                origin:   (10.0, 20.0),
+                extent:   (128.0, 32.0),
+                circle:   false,
+                rotation: 0.0,
+            },
+            [&west, &east],
+        );
+
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[0].placement.extent.0, 64.0);
+        assert_eq!(
+            draws[0].placement.origin.0 + draws[0].placement.extent.0,
+            draws[1].placement.origin.0
+        );
+        assert_eq!(draws[0].uv.origin.0, 0.5);
+        assert_eq!(draws[0].uv.extent.0, 0.5);
+        assert_eq!(draws[1].uv.origin.0, 0.0);
+        assert_eq!(draws[1].uv.extent.0, 0.5);
+    }
+
+    #[test]
+    fn selecting_a_region_does_not_mix_facets() {
+        let matching = chunk(0, 0);
+        let other_facet = RadarChunk::new(
+            RadarChunkKey::new(
+                Facet(1),
+                RadarLod::new(0),
+                RadarChunkCoord::new(0, 0),
+                RadarRevision(0),
+            ),
+            vec![Color16(0x03e0); usize::from(BASE_CHUNK_TILES).pow(2)],
+        )
+        .unwrap();
+        let draws = select_region_chunks(
+            region((0, 0), (16, 16)),
+            Placement {
+                origin:   (0.0, 0.0),
+                extent:   (16.0, 16.0),
+                circle:   false,
+                rotation: 0.0,
+            },
+            [&matching, &other_facet],
+        );
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].chunk.key(), matching.key());
+    }
+
+    #[test]
+    fn a_coarse_stand_in_is_placed_by_its_own_lod_and_painted_under_the_fine_one() {
+        // The level-one product covering the four base chunks at the origin: the
+        // same pixel count over twice the ground in each direction.
+        let parent = RadarChunk::new(
+            RadarChunkKey::new(
+                Facet(0),
+                RadarLod::new(1),
+                RadarChunkCoord::new(0, 0),
+                RadarRevision(0),
+            ),
+            vec![Color16(0x03e0); usize::from(BASE_CHUNK_TILES).pow(2)],
+        )
+        .unwrap();
+        let north_west = chunk(0, 0);
+        let side = BASE_CHUNK_TILES * 2;
+        let draws = select_region_chunks(
+            region((0, 0), (side, side)),
+            Placement {
+                origin:   (0.0, 0.0),
+                extent:   (f32::from(side), f32::from(side)),
+                circle:   false,
+                rotation: 0.0,
+            },
+            // Handed in fine-first on purpose: the order drawn is this
+            // function's answer, not its caller's.
+            [&north_west, &parent],
+        );
+
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[0].chunk.key().lod(), 1, "the stand-in is painted first");
+        assert_eq!(
+            draws[0].placement.extent,
+            (f32::from(side), f32::from(side)),
+            "and it covers all four children's ground, not one chunk's",
+        );
+        assert_eq!(draws[0].uv.extent, (1.0, 1.0), "all of its own pixels");
+        assert_eq!(draws[1].chunk.key().lod(), 0, "the exact product paints over it");
+        assert_eq!(
+            draws[1].placement.extent,
+            (f32::from(BASE_CHUNK_TILES), f32::from(BASE_CHUNK_TILES)),
+        );
+    }
+
+    #[test]
+    fn one_product_is_one_draw_however_many_requests_fell_back_to_it() {
+        let parent = RadarChunk::new(
+            RadarChunkKey::new(
+                Facet(0),
+                RadarLod::new(1),
+                RadarChunkCoord::new(0, 0),
+                RadarRevision(0),
+            ),
+            vec![Color16(0x03e0); usize::from(BASE_CHUNK_TILES).pow(2)],
+        )
+        .unwrap();
+        let side = BASE_CHUNK_TILES * 2;
+        let draws = select_region_chunks(
+            region((0, 0), (side, side)),
+            Placement {
+                origin:   (0.0, 0.0),
+                extent:   (f32::from(side), f32::from(side)),
+                circle:   false,
+                rotation: 0.0,
+            },
+            // What four base-chunk requests all falling back to one ancestor
+            // hand in — the same product, four times.
+            [&parent, &parent, &parent, &parent],
+        );
+        assert_eq!(draws.len(), 1);
+    }
+
+    #[test]
+    fn over_capacity_keeps_the_draws_nearest_the_windows_centre_not_the_northmost() {
+        let north = chunk(0, 0);
+        let south = chunk(0, 1);
+        let at = Placement {
+            origin:   (0.0, 0.0),
+            extent:   (100.0, 100.0),
+            circle:   false,
+            rotation: 0.0,
+        };
+        let uv = ChunkUv {
+            origin: (0.0, 0.0),
+            extent: (1.0, 1.0),
+        };
+        // Centre is (50, 50). The north chunk is farther from it than the south
+        // one — a raster-order truncation would keep north regardless, since it
+        // sorts first; distance from centre must keep south instead.
+        let far_north = RadarChunkDraw {
+            chunk: &north,
+            placement: Placement {
+                origin:   (50.0, 10.0),
+                extent:   (0.0, 0.0),
+                circle:   false,
+                rotation: 0.0,
+            },
+            uv,
+        };
+        let near_south = RadarChunkDraw {
+            chunk: &south,
+            placement: Placement {
+                origin:   (50.0, 60.0),
+                extent:   (0.0, 0.0),
+                circle:   false,
+                rotation: 0.0,
+            },
+            uv,
+        };
+
+        let kept = cap_draws_by_distance(vec![far_north, near_south], 1, at);
+
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            kept[0].chunk.key(),
+            south.key(),
+            "distance from the window's own centre decides, not raster order"
+        );
+    }
+
+    #[test]
+    fn capping_restores_paint_order_among_the_survivors() {
+        let far = chunk(9, 9);
+        let fine = chunk(0, 0);
+        let ancestor = RadarChunk::new(
+            RadarChunkKey::new(
+                Facet(0),
+                RadarLod::new(1),
+                RadarChunkCoord::new(0, 0),
+                RadarRevision(0),
+            ),
+            vec![Color16(0x03e0); usize::from(BASE_CHUNK_TILES).pow(2)],
+        )
+        .unwrap();
+        let at = Placement {
+            origin:   (0.0, 0.0),
+            extent:   (100.0, 100.0),
+            circle:   false,
+            rotation: 0.0,
+        };
+        let uv = ChunkUv {
+            origin: (0.0, 0.0),
+            extent: (1.0, 1.0),
+        };
+        let placement_at = |x: f32, y: f32| {
+            Placement {
+                origin:   (x, y),
+                extent:   (0.0, 0.0),
+                circle:   false,
+                rotation: 0.0,
+            }
+        };
+        // Fed in fine-first and with the ancestor's placement, not its LOD,
+        // making it the *second*-nearest of the three: only distance decides
+        // who is dropped, and paint order has to be restored afterwards.
+        let draws = vec![
+            RadarChunkDraw {
+                chunk: &fine,
+                placement: placement_at(49.0, 49.0),
+                uv,
+            },
+            RadarChunkDraw {
+                chunk: &far,
+                placement: placement_at(1000.0, 1000.0),
+                uv,
+            },
+            RadarChunkDraw {
+                chunk: &ancestor,
+                placement: placement_at(50.0, 50.0),
+                uv,
+            },
+        ];
+
+        let kept = cap_draws_by_distance(draws, 2, at);
+
+        assert_eq!(kept.len(), 2);
+        assert!(
+            kept.iter().all(|draw| draw.chunk.key() != far.key()),
+            "the far chunk is what the budget should drop"
+        );
+        assert_eq!(
+            kept[0].chunk.key(),
+            ancestor.key(),
+            "paint order is restored on the survivors: the coarse stand-in still paints first"
+        );
+        assert_eq!(kept[1].chunk.key(), fine.key());
+    }
+
+    /// A region of `side` tiles drawn at `magnify` window pixels a tile.
+    fn window(side: u16, magnify: f32) -> (RadarRegion, Placement) {
+        (
+            region((100, 100), (side, side)),
+            Placement {
+                origin:   (10.0, 20.0),
+                extent:   (f32::from(side) * magnify, f32::from(side) * magnify),
+                circle:   false,
+                rotation: 0.0,
+            },
+        )
+    }
+
+    #[test]
+    fn a_marker_is_a_cross_of_tile_sized_quads_where_the_body_stands() {
+        let (region, at) = window(16, 2.0);
+        let marker = RadarMarker {
+            tile:  RadarTile::new(104, 108),
+            color: Color16(0x7FFF),
+        };
+        let quads = select_marker_quads(region, at, [&marker]);
+
+        assert_eq!(quads.len(), MARKER_ARMS.len(), "every arm is on the map");
+        // The centre arm comes first, and it is the tile itself: four tiles east
+        // and eight south of the region's corner, at two window pixels a tile.
+        assert_eq!(quads[0].0.origin, (10.0 + 8.0, 20.0 + 16.0));
+        assert_eq!(
+            quads[0].0.extent,
+            (2.0, 2.0),
+            "a marker pixel is a tile, so it keeps its size as the window is magnified"
+        );
+        assert!(quads.iter().all(|(_, color)| *color == marker.color));
+    }
+
+    #[test]
+    fn a_markers_arms_are_dropped_at_the_regions_edge_rather_than_clamped_onto_it() {
+        let (region, at) = window(16, 1.0);
+        // The region's own north-west tile: the west and north arms are outside
+        // the window, and drawing them at the edge would put the cross's centre
+        // one tile from where the body actually is.
+        let corner = RadarMarker {
+            tile:  RadarTile::new(100, 100),
+            color: Color16(0x7FFF),
+        };
+        let quads = select_marker_quads(region, at, [&corner]);
+        assert_eq!(quads.len(), 3);
+        assert!(quads.iter().all(|(placement, _)| {
+            placement.origin.0 >= at.origin.0 && placement.origin.1 >= at.origin.1
+        }));
+
+        let outside = RadarMarker {
+            tile:  RadarTile::new(200, 200),
+            color: Color16(0x7FFF),
+        };
+        assert!(
+            select_marker_quads(region, at, [&outside]).is_empty(),
+            "a body off the shown rectangle has no marker at all, not one at its edge"
+        );
+    }
 }

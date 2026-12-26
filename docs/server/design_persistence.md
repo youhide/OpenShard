@@ -69,16 +69,40 @@ Three rules govern *when*:
 - **Logout uses `Journal::keep`, not `touch`.** A touch is a promise to read the
   entity at the next save, and the entity is about to be despawned. Logout is
   when a save matters most, so the record is taken before the despawn.
-- **A failed write costs a full sweep, not a rollback.** Re-writing the failed
-  snapshot would put everyone back where they were when the write started. The
-  save task signals the loop instead, and the loop calls `World::resweep` so the
-  next save reads the world fresh.
+- **A failed write keeps its snapshot.** A fresh sweep cannot reconstruct a
+  drained logout record or deletion. Store writes are transactional replacements,
+  upserts and deletions, so retrying the identical snapshot before any later
+  snapshot is idempotent even if its commit acknowledgement was lost. Database
+  errors retry after 1, 2, 4, 8, 16 and then at most every 30 seconds; the
+  failed batch counts as unwritten throughout. Schema mismatch or corrupt data
+  stops play and reports shutdown failure rather than claiming the world saved.
+  PostgreSQL reconnects a closed connection before the next save attempt.
 
 `persistence.save_seconds` is the periodic cadence — `0` means only shutdown and
 a staff `.save`. A save never stops the world, so the setting is only how much a
 crash may cost. The staff `.save` announces "the world is being saved" the way
 the old shards did, **without** their pause, because a snapshot here is an
 instant memcpy rather than a synchronous walk of the world.
+
+## Backpressure
+
+The shard holds at most two waiting snapshots and one in-flight transaction.
+When the waiting queue is full, it tells the world before each tick to defer
+periodic or staff save requests. The journal is not drained, so logged-out
+characters, inventories and deletions survive; once space becomes available,
+one fresh snapshot covers the accumulated changes. Repeated logouts keep only
+the latest record and inventory per serial, deletions remove stale kept rows,
+and dead entity handles are retired while a request is deferred. A reconnected
+character is saved from its live state only, not its obsolete logout copy.
+The journal
+scales with unique outstanding changes, not the number of save requests.
+The tick never awaits the store. The first deferred request emits a warning; the existing save backlog
+metrics expose outstanding writes and rows.
+
+After play has stopped, shutdown takes the final snapshot regardless of
+backpressure, awaits room in the queue and then joins the save task. A second
+signal still force-exits and names abandoned writes. There is intentionally no
+automatic shutdown timeout.
 
 ## One `Store`, three backends, chosen by what the setting looks like
 

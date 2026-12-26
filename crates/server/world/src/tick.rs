@@ -306,6 +306,12 @@ pub struct World {
     journal:             Journal,
     /// How often to offer a snapshot, in ticks. Zero never saves.
     save_every:          u64,
+    /// Whether the shard has a free place for a new snapshot this tick.
+    save_backpressured:  bool,
+    /// A save requested while the handoff was full; the journal stays intact.
+    save_deferred:       bool,
+    /// A deferred periodic save still needs its player-facing notice.
+    periodic_deferred:   bool,
     /// Snapshots the tick has taken and nobody has collected yet.
     saves:               Vec<Snapshot>,
     /// Where every stored character was when it was last seen: seeded from the
@@ -444,6 +450,9 @@ impl World {
             ),
             journal:             Journal::new(),
             save_every:          SAVE_EVERY_TICKS,
+            save_backpressured:  false,
+            save_deferred:       false,
+            periodic_deferred:   false,
             saves:               Vec::new(),
             roster:              Roster::new(),
             screen:              screen::CharacterScreen::default(),
@@ -497,7 +506,20 @@ impl World {
     /// while the tick is applying commands, so it cannot be known beforehand.
     #[must_use]
     pub const fn periodic_save_due_next_tick(&self) -> bool {
-        self.save_every != 0 && (self.state.ticks.raw() + 1).is_multiple_of(self.save_every)
+        !self.save_backpressured
+            && (self.periodic_deferred
+                || (self.save_every != 0 && (self.state.ticks.raw() + 1).is_multiple_of(self.save_every)))
+    }
+
+    /// Allow the shard to defer taking a snapshot without draining the journal.
+    /// The caller sets this before each tick; the tick never waits on I/O.
+    pub fn set_save_backpressure(&mut self, blocked: bool) {
+        self.save_backpressured = blocked;
+    }
+
+    /// Whether a periodic or staff save is waiting for handoff capacity.
+    pub const fn save_deferred(&self) -> bool {
+        self.save_deferred
     }
 
     /// Set the tunable gameplay rules. The server builds these from the
@@ -814,19 +836,9 @@ impl World {
 
     /// Mark everything as needing saving, whatever the tracking thinks.
     ///
-    /// # This is what a failed save costs
-    ///
-    /// The precise answer is to remember which entities were in the snapshot
-    /// that failed and mark those. The reason not to is that it means the world
-    /// tracking in-flight writes — a map of tick to entities, a message back per
-    /// success, and a leak the first time a store neither succeeds nor fails.
-    /// That is real bookkeeping on the common path to make the rare path cheap.
-    ///
-    /// So the rare path is expensive instead: a save that failed makes the next
-    /// one a full sweep. It is more rows than necessary, it is always correct
-    /// whatever was lost, and it costs nothing at all when nothing goes wrong.
-    ///
-    /// Also for shutdown, where "everything" is the only right answer.
+    /// For an explicit full sweep: this marks live characters, not previously
+    /// drained logout records or removals. Failed snapshots must therefore be
+    /// retained by the save task until they are acknowledged.
     pub fn resweep(&mut self) {
         let characters: Vec<EntityId> = self
             .state
@@ -1112,11 +1124,8 @@ impl World {
         self.mark_dirty();
         // A staff `.save` this tick forces a snapshot now; otherwise the cadence
         // decides. Either way the world never pauses — the snapshot is instant.
-        if std::mem::take(&mut self.state.save_requested) {
-            self.take_snapshot();
-        } else {
-            self.offer_snapshot();
-        }
+        let requested = std::mem::take(&mut self.state.save_requested);
+        self.offer_snapshot(requested);
 
         // Retire the oldest events. Once per tick, after every system, so that
         // "one tick" means the same thing for every event type.

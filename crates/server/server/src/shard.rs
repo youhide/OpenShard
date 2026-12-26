@@ -5,6 +5,7 @@ use std::sync::atomic::{
 };
 
 use openshard_events::Cursor;
+use openshard_persistence::StoreError;
 
 use super::*;
 
@@ -66,7 +67,7 @@ impl Unwritten {
         self.0.rows.fetch_add(rows, Ordering::Relaxed);
     }
 
-    /// One fewer is: the store answered, or the snapshot never reached the queue
+    /// One fewer is: the store acknowledged success, or the snapshot never reached the queue
     /// at all. Both are "nothing is waiting on it any more", which is the only
     /// thing this counts.
     ///
@@ -158,31 +159,50 @@ impl Default for Reins {
 
 /// Sender half of the tick's outbound-snapshot channel. Only the tick loop in
 /// `run_shard` ever has a snapshot to hand off, so this stays private to the
-/// module rather than a bare `UnboundedSender` some unrelated `Snapshot`
+/// module rather than a bare `Sender` some unrelated `Snapshot`
 /// producer could be handed by mistake.
 ///
 /// It carries the [`Unwritten`] tally because this is the only place a snapshot
 /// enters the queue: counting here rather than at each call site is the same
 /// argument as marking persistence dirty from the event bus — a `queued()`
 /// beside every `send` works, and then one is forgotten.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct SnapshotTx {
-    snapshots: mpsc::UnboundedSender<Snapshot>,
+    snapshots: mpsc::Sender<Snapshot>,
     unwritten: Unwritten,
 }
 
 impl SnapshotTx {
-    // Boxed: a bare `SendError<Snapshot>` carries a whole `Snapshot` by value,
-    // which is the failure case's problem alone — the caller here only ever
-    // checks `is_err()` and never wants that weight on the stack.
-    fn send(&self, snapshot: Snapshot) -> Result<(), Box<mpsc::error::SendError<Snapshot>>> {
+    /// Only this sender produces snapshots, so available capacity cannot
+    /// disappear between the check and the tick's single handoff. A closed
+    /// receiver is not backpressure: let the handoff report its failure.
+    fn backpressured(&self) -> bool {
+        !self.snapshots.is_closed() && self.snapshots.capacity() == 0
+    }
+
+    fn send(&self, snapshot: Snapshot) -> Result<(), Box<mpsc::error::TrySendError<Snapshot>>> {
         // Counted before the send, and only kept if the send took it: a snapshot
         // the channel refused was never handed over, so it is not outstanding
         // work — it is work that went nowhere, and the receiver that would have
         // decremented it is gone.
         let rows = snapshot.len();
         self.unwritten.queued(rows);
-        self.snapshots.send(snapshot).map_err(|error| {
+        self.snapshots.try_send(snapshot).map_err(|error| {
+            self.unwritten.cleared(rows);
+            assert!(
+                !matches!(&error, mpsc::error::TrySendError::Full(_)),
+                "the single snapshot producer must check capacity before ticking"
+            );
+            Box::new(error)
+        })
+    }
+
+    /// With play stopped, wait for room to hand over the last snapshot. Count
+    /// the final sweep even while waiting for room, so a second signal names it.
+    async fn send_final(&self, snapshot: Snapshot) -> Result<(), Box<mpsc::error::SendError<Snapshot>>> {
+        let rows = snapshot.len();
+        self.unwritten.queued(rows);
+        self.snapshots.send(snapshot).await.map_err(|error| {
             self.unwritten.cleared(rows);
             Box::new(error)
         })
@@ -195,7 +215,7 @@ impl SnapshotTx {
 /// one side and down on the other.
 #[derive(Debug)]
 pub(crate) struct SnapshotRx {
-    snapshots: mpsc::UnboundedReceiver<Snapshot>,
+    snapshots: mpsc::Receiver<Snapshot>,
     unwritten: Unwritten,
 }
 
@@ -205,8 +225,12 @@ impl SnapshotRx {
     }
 }
 
+// Keep only two waiting snapshots, plus the one the store is writing.
+// New requests coalesce in the world's journal instead of filling memory.
+const SNAPSHOT_QUEUE_CAPACITY: usize = 2;
+
 fn snapshot_channel(unwritten: Unwritten) -> (SnapshotTx, SnapshotRx) {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(SNAPSHOT_QUEUE_CAPACITY);
     (
         SnapshotTx {
             snapshots: tx,
@@ -229,10 +253,10 @@ enum ShutdownSnapshotHandoff {
     SaveTaskGone { tick: u64, rows: usize },
 }
 
-fn handoff_shutdown_snapshot(saves: &SnapshotTx, snapshot: Snapshot) -> ShutdownSnapshotHandoff {
+async fn handoff_shutdown_snapshot(saves: &SnapshotTx, snapshot: Snapshot) -> ShutdownSnapshotHandoff {
     let tick = snapshot.tick;
     let rows = snapshot.len();
-    match saves.send(snapshot) {
+    match saves.send_final(snapshot).await {
         Ok(()) => ShutdownSnapshotHandoff::Queued,
         Err(_) => ShutdownSnapshotHandoff::SaveTaskGone { tick, rows },
     }
@@ -271,35 +295,6 @@ fn stop_for_failed_tick_handoff(shutdown: &Shutdown, outcome: TickOutcome) -> Op
     }
 }
 
-/// Sender half of the save task's failure-signal channel — a save failed and
-/// the tick loop should mark the world for a full resweep. The unit payload
-/// makes it easy to reach for a bare `mpsc::unbounded_channel::<()>()` at a
-/// call site that also happens to touch snapshots; the newtype keeps the two
-/// from being confused for each other by the compiler as well as the reader.
-#[derive(Debug, Clone)]
-pub(crate) struct FailureTx(mpsc::UnboundedSender<()>);
-
-impl FailureTx {
-    fn send(&self) -> Result<(), mpsc::error::SendError<()>> {
-        self.0.send(())
-    }
-}
-
-/// Receiver half of [`FailureTx`], read by the tick loop in `run_shard`.
-#[derive(Debug)]
-struct FailureRx(mpsc::UnboundedReceiver<()>);
-
-impl FailureRx {
-    async fn recv(&mut self) -> Option<()> {
-        self.0.recv().await
-    }
-}
-
-fn failure_channel() -> (FailureTx, FailureRx) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    (FailureTx(tx), FailureRx(rx))
-}
-
 /// Sender half of the save task's successful-write signal. Unlike a handoff,
 /// this means the store has answered successfully, so it is the one moment the
 /// shard may honestly tell a player that the save is complete.
@@ -328,52 +323,68 @@ fn saved_channel() -> (SavedTx, SavedRx) {
     (SavedTx(tx), SavedRx(rx))
 }
 
-/// Write snapshots, forever, on a task nothing waits for.
-///
-/// # This is the only place that touches a disk
-///
-/// And it is deliberately somewhere the tick cannot reach. The world hands over
-/// owned values and moves on; whatever happens here — a slow disk, a lock, a
-/// database in another country — happens to this task and to nothing else. A
-/// shard whose store is wedged saves late. It does not lag, and it does not stop
-/// letting people play.
-///
-/// # A failed write is reported, not retried here
-///
-/// Retrying from here would write the same stale snapshot at a world that has
-/// moved on. The failure goes back to the shard loop, which asks the world for a
-/// full sweep — see `World::resweep`. The cost of a failure is a fat save, and
-/// the recovery reads the world as it is now rather than as it was.
-async fn save_loop(store: Arc<Store>, mut snapshots: SnapshotRx, failures: FailureTx, saved: SavedTx) {
+/// Write snapshots in handoff order, without delaying gameplay.
+async fn save_loop(
+    store: Arc<Store>,
+    snapshots: SnapshotRx,
+    saved: SavedTx,
+    reins: Reins,
+) -> Result<(), StoreError> {
+    save_loop_with(snapshots, saved, reins, move |snapshot| {
+        let store = Arc::clone(&store);
+        async move { store.save(&snapshot).await }
+    })
+    .await
+}
+
+/// Keep the failed batch in flight until its transaction is acknowledged.
+/// Every backend writes absolute records and replaces or removes rows, so
+/// replaying the *same* batch before any newer write is safe even when a commit
+/// succeeded but its acknowledgement was lost. A fresh world sweep alone
+/// cannot recover drained logout records or deletion tombstones.
+async fn save_loop_with<F, Fut>(
+    mut snapshots: SnapshotRx,
+    saved: SavedTx,
+    reins: Reins,
+    mut save: F,
+) -> Result<(), StoreError>
+where
+    F: FnMut(Arc<Snapshot>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), StoreError>>,
+{
+    let metrics = reins.metrics();
     while let Some(snapshot) = snapshots.recv().await {
+        let snapshot = Arc::new(snapshot);
         let rows = snapshot.len();
         let started = Instant::now();
-        match store.save(&snapshot).await {
-            Ok(()) => {
-                debug!(
-                    tick = snapshot.tick,
-                    rows,
-                    took = ?started.elapsed(),
-                    "saved"
-                );
-                // The shard may already be shutting down, in which case there
-                // is no player-facing loop left to hear this. The write still
-                // succeeded, so dropping this notification is harmless.
-                let _ = saved.send(snapshot.tick);
-            }
-            Err(error) => {
-                error!(tick = snapshot.tick, rows, %error, "save failed; the next one will be a full sweep");
-                // If the shard loop is gone there is nobody to sweep and nothing
-                // to do about it. The `let _` is that, not carelessness.
-                let _ = failures.send();
+        let mut delay = Duration::from_secs(1);
+        loop {
+            match save(Arc::clone(&snapshot)).await {
+                Ok(()) => {
+                    debug!(tick = snapshot.tick, rows, took = ?started.elapsed(), "saved");
+                    snapshots.unwritten.cleared(rows);
+                    metrics.save_completed();
+                    let _ = saved.send(snapshot.tick);
+                    break;
+                }
+                Err(error) => {
+                    metrics.save_failed();
+                    if !matches!(&error, StoreError::Database(_)) {
+                        error!(tick = snapshot.tick, rows, %error, "unrecoverable save failure; stopping with unsaved rows");
+                        // A schema mismatch or corrupt snapshot cannot be fixed
+                        // by waiting. Stop accepting play, retain the outstanding
+                        // counts and return failure to the shutdown join.
+                        reins.shutdown().stop();
+                        return Err(error);
+                    }
+                    error!(tick = snapshot.tick, rows, %error, retry_in = ?delay, "save failed; retaining snapshot for retry");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
             }
         }
-        // After the store has answered, and whichever way it answered: a write
-        // that failed is not going to be retried from here, so nothing is
-        // waiting on it any more. It is out of the tally for the same reason it
-        // is out of the queue.
-        snapshots.unwritten.cleared(rows);
     }
+    Ok(())
 }
 
 /// How often abandoned auth keys are swept out of memory.
@@ -451,6 +462,8 @@ impl Shard {
     /// Run one tick: advance the world, flush its outbound packets, hand off its
     /// snapshots, and pump the gameplay script.
     fn tick(&mut self) -> TickOutcome {
+        let was_deferred = self.world.save_deferred();
+        self.world.set_save_backpressure(self.saves.backpressured());
         let periodic_save_due = self.world.periodic_save_due_next_tick();
         if periodic_save_due {
             // `announce` only queues the packet. Flush before constructing the
@@ -460,6 +473,9 @@ impl Shard {
             self.flush_outbound();
         }
         self.world.tick(Instant::now());
+        if !was_deferred && self.world.save_deferred() {
+            warn!("save queue full; deferring snapshot until the store catches up");
+        }
         // Before anything is sent: what the world did this tick decides which
         // connections are in it, and a refusal means there is nobody left to send
         // to.
@@ -693,7 +709,6 @@ pub async fn run_shard(
         .expect("Config::validate rejects an IPv6 server.advertise");
 
     let (saves, snapshots) = snapshot_channel(reins.unwritten());
-    let (failed, mut failures) = failure_channel();
     let (saved_tx, mut saved_rx) = saved_channel();
     let (verifier, mut verdicts) = Verifier::new();
 
@@ -704,7 +719,7 @@ pub async fn run_shard(
 
     // Kept, not detached: shutdown hands it a final snapshot, closes the channel,
     // and awaits this task so every queued write lands before the process exits.
-    let save_task = tokio::spawn(save_loop(store, snapshots, failed, saved_tx));
+    let save_task = tokio::spawn(save_loop(store, snapshots, saved_tx, reins.clone()));
 
     let mut shard = Shard {
         // Taken here, beside the script's cursors and for the same reason: before
@@ -819,18 +834,9 @@ pub async fn run_shard(
                 }
             }
 
-            // Before `events`: a store that is failing is worth hearing about
-            // ahead of the next packet, and there is never a queue of these.
-            Some(()) = failures.recv() => {
-                warn!("a save failed; marking the world for a full sweep");
-                metrics.save_failed();
-                shard.world.resweep();
-            }
-
             // A periodic save was announced before snapshot construction, and
             // only this success signal lets us say that it truly landed.
             Some(tick) = saved_rx.recv() => {
-                metrics.save_completed();
                 shard.announce_completed_periodic_save(tick);
             }
 
@@ -912,7 +918,7 @@ pub async fn run_shard(
     world.take_snapshot();
     let mut all_snapshots_handed_off = true;
     for snapshot in world.drain_saves() {
-        match handoff_shutdown_snapshot(&saves, snapshot) {
+        match handoff_shutdown_snapshot(&saves, snapshot).await {
             ShutdownSnapshotHandoff::Queued => {}
             ShutdownSnapshotHandoff::SaveTaskGone { tick, rows } => {
                 all_snapshots_handed_off = false;
@@ -925,7 +931,11 @@ pub async fn run_shard(
     }
     drop(saves);
     let save_task_finished = match save_task.await {
-        Ok(()) => true,
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            error!(%error, "the save task ended with unsaved rows");
+            false
+        }
         Err(error) => {
             error!(%error, "the save task did not finish cleanly on shutdown");
             false
@@ -1497,7 +1507,6 @@ mod tests {
         // that cost nothing and one that dropped a full sweep is invisible.
         let unwritten = Unwritten::new();
         let (saves, snapshots) = snapshot_channel(unwritten.clone());
-        let (failed, _failures) = failure_channel();
         let (saved, mut completed) = saved_channel();
 
         // Handed over with nothing draining the queue: this is exactly the
@@ -1512,7 +1521,7 @@ mod tests {
         // runs it to the end of the queue rather than forever.
         drop(saves);
         let store = Arc::new(Store::memory());
-        save_loop(store, snapshots, failed, saved).await;
+        save_loop(store, snapshots, saved, Reins::new()).await.unwrap();
 
         assert_eq!(unwritten.writes(), 0, "nothing is owed once the store answered");
         assert_eq!(unwritten.rows(), 0, "and no rows are left behind in the count");
@@ -1521,6 +1530,207 @@ mod tests {
             Some(1),
             "the successful write reaches the shard loop"
         );
+    }
+
+    fn offline_character(serial: u32, x: u16) -> openshard_persistence::CharacterRecord {
+        use openshard_persistence::{
+            CharacterRecord,
+            StatLockRecord,
+        };
+        use openshard_protocol::identity::{
+            AccountName,
+            CharacterName,
+        };
+        use openshard_protocol::serial::Serial;
+        CharacterRecord {
+            serial: Serial::new(serial).unwrap(),
+            account: AccountName::new("admin"),
+            name: CharacterName::new("Alpha"),
+            body: 0x0190,
+            hue: 0,
+            facet: 0,
+            x,
+            y: 1600,
+            z: 30,
+            facing: 0,
+            strength: 100,
+            dexterity: 100,
+            intelligence: 100,
+            skills: vec![],
+            effects: vec![],
+            dead: false,
+            fame: 0,
+            karma: 0,
+            murders: 0,
+            quests: vec![],
+            done_quests: vec![],
+            guild: None,
+            guild_title: String::new(),
+            guild_rank: 0,
+            guild_candidate: None,
+            stat_locks: StatLockRecord::default(),
+        }
+    }
+
+    fn offline_item(serial: u32, owner: u32, container: u32) -> openshard_persistence::ItemRecord {
+        use openshard_protocol::serial::Serial;
+        openshard_persistence::ItemRecord {
+            serial:         Serial::new(serial).expect("a valid test serial"),
+            owner:          Some(Serial::new(owner).expect("a valid test serial")),
+            graphic:        0x0EED,
+            hue:            0,
+            kind:           None,
+            material:       None,
+            amount:         1,
+            stackable:      false,
+            container_gump: None,
+            price:          None,
+            name:           None,
+            spellbook:      None,
+            corpse:         None,
+            poison:         None,
+            trap:           None,
+            uses:           None,
+            crafted:        None,
+            rune:           None,
+            runebook:       None,
+            locked_down:    None,
+            addon:          None,
+            loom_phase:     None,
+            affixes:        Vec::new(),
+            location:       openshard_persistence::ItemLocation::Contained {
+                container: Serial::new(container).expect("a valid test serial"),
+                x:         0,
+                y:         0,
+                grid:      0,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_and_ambiguously_committed_snapshots_retry_before_later_writes() {
+        let reins = Reins::new();
+        let (saves, snapshots) = snapshot_channel(reins.unwritten());
+        let (saved, mut completed) = saved_channel();
+        let store = Arc::new(Store::sqlite(SqliteStore::open_in_memory().unwrap()));
+        // These records represent offline characters. A resweep can no longer
+        // reconstruct the logout position or which character was deleted.
+        let mut initial = three_rows(0);
+        initial.removed.clear();
+        initial.characters = vec![offline_character(1, 100), offline_character(2, 200)];
+        use openshard_persistence::Inventory;
+        use openshard_protocol::serial::Serial;
+        initial.inventories = vec![Inventory {
+            owner: Serial::new(2).unwrap(),
+            items: vec![offline_item(0x4000_0001, 2, 2), offline_item(0x4000_0002, 2, 2)],
+        }];
+        store.save(&initial).await.unwrap();
+        let mut logout = three_rows(1);
+        logout.removed = vec![2];
+        logout.characters = vec![offline_character(1, 777)];
+        // The first item changed owners before the second character was
+        // deleted; the second item must disappear with its former owner.
+        logout.inventories = vec![Inventory {
+            owner: Serial::new(1).unwrap(),
+            items: vec![offline_item(0x4000_0001, 1, 1)],
+        }];
+        let mut later = three_rows(2);
+        later.removed.clear();
+        later.characters = vec![offline_character(3, 333)];
+        saves.send(logout).unwrap();
+        saves.send(later).unwrap();
+        drop(saves);
+
+        let mut attempts = 0;
+        let worker_store = store.clone();
+        let counts = reins.unwritten();
+        save_loop_with(snapshots, saved, reins.clone(), |snapshot| {
+            attempts += 1;
+            let attempt = attempts;
+            let store = worker_store.clone();
+            let counts = counts.clone();
+            async move {
+                assert_eq!(snapshot.tick, if attempt <= 3 { 1 } else { 2 });
+                if attempt <= 3 {
+                    assert_eq!(counts.writes(), 2);
+                    assert_eq!(counts.rows(), 4);
+                }
+                if attempt == 1 {
+                    return Err(StoreError::Database("temporary failure before commit".into()));
+                }
+                store.save(&snapshot).await?;
+                if attempt == 2 {
+                    return Err(StoreError::Database("commit acknowledgement lost".into()));
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(attempts, 4);
+        assert_eq!(completed.recv().await, Some(1));
+        assert_eq!(completed.recv().await, Some(2));
+        assert_eq!(completed.recv().await, None);
+        assert_eq!(reins.unwritten().writes(), 0);
+        assert_eq!(reins.unwritten().rows(), 0);
+        assert_eq!(reins.metrics().read().saves_failed, 2);
+        assert_eq!(reins.metrics().read().saves_completed, 2);
+        let characters = store.characters().await.unwrap();
+        assert_eq!(characters.len(), 2);
+        assert!(characters.iter().any(|c| c.serial.raw() == 1 && c.x == 777));
+        assert!(characters.iter().any(|c| c.serial.raw() == 3 && c.x == 333));
+        assert!(!characters.iter().any(|c| c.serial.raw() == 2));
+        let items = store.items().await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].serial.raw(), 0x4000_0001);
+        assert_eq!(items[0].owner, Some(Serial::new(1).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn unrecoverable_shutdown_write_returns_failure_and_retains_unwritten_count() {
+        let reins = Reins::new();
+        let (saves, snapshots) = snapshot_channel(reins.unwritten());
+        let (saved, mut completed) = saved_channel();
+        let mut incompatible = three_rows(1);
+        incompatible.schema = SCHEMA_VERSION + 1;
+        saves.send_final(incompatible).await.unwrap();
+        drop(saves);
+        let error = save_loop(Arc::new(Store::memory()), snapshots, saved, reins.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::SchemaMismatch { .. }));
+        assert_eq!(completed.recv().await, None);
+        assert!(reins.shutdown().is_stopping());
+        assert_eq!(reins.unwritten().writes(), 1);
+        assert_eq!(reins.unwritten().rows(), 3);
+        assert_eq!(reins.metrics().read().saves_failed, 1);
+        assert_eq!(reins.metrics().read().saves_completed, 0);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_store_has_bounded_waiting_work_and_shutdown_keeps_its_final_snapshot() {
+        let unwritten = Unwritten::new();
+        let (saves, mut snapshots) = snapshot_channel(unwritten.clone());
+        for tick in 0..SNAPSHOT_QUEUE_CAPACITY {
+            assert!(!saves.backpressured());
+            saves.send(three_rows(tick as u64)).unwrap();
+        }
+        assert!(saves.backpressured());
+        assert_eq!(unwritten.writes(), SNAPSHOT_QUEUE_CAPACITY);
+
+        let final_snapshot = saves.send_final(three_rows(99));
+        tokio::pin!(final_snapshot);
+        tokio::select! {
+            biased;
+            _ = &mut final_snapshot => panic!("the final snapshot must wait for room"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(unwritten.writes(), SNAPSHOT_QUEUE_CAPACITY + 1);
+        assert_eq!(snapshots.recv().await.unwrap().tick, 0);
+        final_snapshot.await.unwrap();
+        assert_eq!(snapshots.recv().await.unwrap().tick, 1);
+        assert_eq!(snapshots.recv().await.unwrap().tick, 99);
     }
 
     #[test]
@@ -1543,18 +1753,18 @@ mod tests {
         assert_eq!(unwritten.rows(), 0);
     }
 
-    #[test]
-    fn shutdown_handoff_says_when_the_save_task_is_gone() {
+    #[tokio::test]
+    async fn shutdown_handoff_says_when_the_save_task_is_gone() {
         let (saves, _snapshots) = snapshot_channel(Unwritten::new());
         assert_eq!(
-            handoff_shutdown_snapshot(&saves, three_rows(1)),
+            handoff_shutdown_snapshot(&saves, three_rows(1)).await,
             ShutdownSnapshotHandoff::Queued
         );
 
         let (saves, snapshots) = snapshot_channel(Unwritten::new());
         drop(snapshots);
         assert_eq!(
-            handoff_shutdown_snapshot(&saves, three_rows(2)),
+            handoff_shutdown_snapshot(&saves, three_rows(2)).await,
             ShutdownSnapshotHandoff::SaveTaskGone { tick: 2, rows: 3 }
         );
     }

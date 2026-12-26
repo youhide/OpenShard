@@ -58,7 +58,7 @@ pub struct ItemDefinition {
     /// these kinds, so guessing would silently pick whichever definition
     /// happens to come first rather than refusing, which is the one thing this
     /// registry exists not to do.
-    pub shared_art:       bool,
+    pub shared_art:      bool,
 }
 
 /// One material grade and how the classic client represents it.

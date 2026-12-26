@@ -112,7 +112,7 @@ completed-but-unread checks. Excess checks are refused immediately; the shard
 loop never waits for a permit. The verifier's tests cover saturation and
 recovery, and the shard test checks the refusal on the wire.
 
-**2. 🚩 `save_loop` has no bound and `run_shard` awaits it forever.** The
+**2. 🚩 `run_shard` awaits the save task forever.** The snapshot queue is bounded to two waiting writes plus one in flight; requests coalesce in the journal while it is full. The
 force-exit of `design_shutdown.md` D2 is the mitigation and not the fix: it now
 names what the impatience cost — the writes and the rows the save task had not
 finished — but a store that never answers is still a shard nobody can stop

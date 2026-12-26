@@ -300,6 +300,9 @@ pub struct PgStore {
     /// One connection, behind an async mutex — see the module docs for why a
     /// single serialised connection rather than a pool.
     client: Arc<Mutex<Client>>,
+    // Used only to re-establish the connection after a transport failure.
+    // Never included in Debug because the URL can contain credentials.
+    url:    String,
 }
 
 impl fmt::Debug for PgStore {
@@ -318,22 +321,43 @@ impl PgStore {
     /// rather than reading it and silently dropping what it does not understand —
     /// the same refusal the SQLite backend makes.
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
-        let (client, connection) = tokio_postgres::connect(url, NoTls).await.map_err(database)?;
+        let client = Self::open_client(url).await?;
+        let client = Self::init(client).await?;
+        Ok(Self {
+            client: Arc::new(Mutex::new(client)),
+            url:    url.to_owned(),
+        })
+    }
 
-        // The connection future is the half of the driver that owns the socket:
-        // until something polls it, the client's calls never leave the process.
-        // It ends when the client is dropped or the server hangs up — and when
-        // the server hangs up, every pending and future client call already
-        // returns its own error, which is where the shard reacts. So there is
-        // nothing to do here but let it finish.
+    async fn open_client(url: &str) -> Result<Client, StoreError> {
+        let (client, connection) = tokio_postgres::connect(url, NoTls).await.map_err(database)?;
         tokio::spawn(async move {
             let _ = connection.await;
         });
-
-        Self::init(client).await
+        Ok(client)
     }
 
-    async fn init(client: Client) -> Result<Self, StoreError> {
+    /// Reconnect only when the driver has lost its socket. Do not initialize
+    /// or migrate a database during gameplay: an absent or changed schema is
+    /// an error, not permission to write a partial world to an empty store.
+    async fn reconnect(&self) -> Result<Client, StoreError> {
+        let client = Self::open_client(&self.url).await?;
+        let version = client
+            .query_opt("SELECT value FROM meta WHERE key = 'schema'", &[])
+            .await
+            .map_err(database)?
+            .map(|row| row.get::<_, i64>(0))
+            .ok_or_else(|| StoreError::Corrupt("missing schema stamp on reconnect".into()))?;
+        if version != i64::from(SCHEMA_VERSION) {
+            return Err(StoreError::SchemaMismatch {
+                found:      u32::try_from(version).unwrap_or(u32::MAX),
+                understood: SCHEMA_VERSION,
+            });
+        }
+        Ok(client)
+    }
+
+    async fn init(client: Client) -> Result<Client, StoreError> {
         client.batch_execute(SCHEMA_SQL).await.map_err(database)?;
 
         // The schema version is stamped once, on a fresh database, and checked on
@@ -413,9 +437,7 @@ impl PgStore {
             }
         }
 
-        Ok(Self {
-            client: Arc::new(Mutex::new(client)),
-        })
+        Ok(client)
     }
 }
 
@@ -431,6 +453,9 @@ impl PgStore {
         }
 
         let mut client = self.client.lock().await;
+        if client.is_closed() {
+            *client = self.reconnect().await?;
+        }
         // One transaction: all of the snapshot or none of it. A half-written
         // world is a world that never existed — see `crate::journal`.
         let transaction = client.transaction().await.map_err(database)?;
@@ -783,7 +808,7 @@ impl PgStore {
             transaction
                 .execute(
                     "INSERT INTO world (id, clock_minutes, rng_state, guild_high_water, alliance_high_water) \
-                     VALUES (0, $1, $2, $3) \
+                     VALUES (0, $1, $2, $3, $4) \
                      ON CONFLICT (id) DO UPDATE SET clock_minutes = EXCLUDED.clock_minutes, \
                      rng_state = EXCLUDED.rng_state, \
                      guild_high_water = EXCLUDED.guild_high_water, \
@@ -1586,7 +1611,8 @@ mod tests {
         });
         client
             .batch_execute(
-                "DROP TABLE IF EXISTS characters; \
+                "DROP TABLE IF EXISTS items; \
+                 DROP TABLE IF EXISTS characters; \
                  DROP TABLE IF EXISTS accounts; \
                  DROP TABLE IF EXISTS world; \
                  DROP TABLE IF EXISTS meta;",
@@ -1854,6 +1880,124 @@ mod tests {
         assert_eq!(characters[0].serial, Serial::new(7).unwrap());
         assert_eq!(characters[0].x, 4242, "position survived the reconnect");
         assert_eq!(reopened.accounts().await.expect("read").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn save_reconnects_a_closed_connection_without_losing_old_characters() {
+        let _guard = LOCK.lock().await;
+        let Some(store) = fresh().await else {
+            return;
+        };
+        store
+            .save(&snapshot(vec![character(7, 4242)], vec![]))
+            .await
+            .unwrap();
+        {
+            let client = store.client.lock().await;
+            // Terminate only this test store's own connection.
+            let _ = client
+                .query_one("SELECT pg_terminate_backend(pg_backend_pid())", &[])
+                .await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !client.is_closed() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("test store socket closed");
+        }
+        store
+            .save(&snapshot(vec![character(8, 1234)], vec![]))
+            .await
+            .expect("reconnect and save");
+        let characters = store.characters().await.unwrap();
+        assert_eq!(characters.len(), 2);
+        assert!(characters.iter().any(|c| c.serial.raw() == 7 && c.x == 4242));
+        assert!(characters.iter().any(|c| c.serial.raw() == 8 && c.x == 1234));
+    }
+
+    fn contained(serial: u32, owner: u32, container: u32) -> ItemRecord {
+        ItemRecord {
+            serial:         Serial::new(serial).expect("a valid test serial"),
+            owner:          Some(Serial::new(owner).expect("a valid test serial")),
+            graphic:        0x0EED,
+            hue:            0,
+            kind:           None,
+            material:       None,
+            amount:         1,
+            stackable:      false,
+            container_gump: None,
+            price:          None,
+            name:           None,
+            spellbook:      None,
+            corpse:         None,
+            poison:         None,
+            trap:           None,
+            uses:           None,
+            crafted:        None,
+            rune:           None,
+            runebook:       None,
+            locked_down:    None,
+            addon:          None,
+            loom_phase:     None,
+            affixes:        Vec::new(),
+            location:       ItemLocation::Contained {
+                container: Serial::new(container).expect("a valid test serial"),
+                x:         0,
+                y:         0,
+                grid:      0,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn replaying_an_offline_snapshot_preserves_transfer_deletion_and_world_state() {
+        let _guard = LOCK.lock().await;
+        let Some(store) = fresh().await else {
+            return;
+        };
+        use crate::record::Inventory;
+        let owner1 = Serial::new(1).unwrap();
+        let owner2 = Serial::new(2).unwrap();
+        let item1 = 0x4000_0001;
+        let item2 = 0x4000_0002;
+        store
+            .save(&Snapshot {
+                inventories: vec![Inventory {
+                    owner: owner2,
+                    items: vec![contained(item1, 2, 2), contained(item2, 2, 2)],
+                }],
+                ..snapshot(vec![character(1, 100), character(2, 200)], vec![])
+            })
+            .await
+            .unwrap();
+        let world = WorldRecord {
+            clock_minutes:       800,
+            rng_state:           0xFEDC_BA98_7654_3210,
+            guild_high_water:    13,
+            alliance_high_water: 42,
+        };
+        let logout = Snapshot {
+            inventories: vec![Inventory {
+                owner: owner1,
+                items: vec![contained(item1, 1, 1)],
+            }],
+            world: Some(world),
+            ..snapshot(vec![character(1, 777)], vec![2])
+        };
+        // The first transaction may have committed before its acknowledgement
+        // was lost. Repeating the same batch must have identical effects.
+        store.save(&logout).await.unwrap();
+        store.save(&logout).await.unwrap();
+        let characters = store.characters().await.unwrap();
+        assert_eq!(characters.len(), 1);
+        assert_eq!(characters[0].serial, owner1);
+        assert_eq!(characters[0].x, 777);
+        let items = store.items().await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].serial.raw(), item1);
+        assert_eq!(items[0].owner, Some(owner1));
+        assert_eq!(store.world().await.unwrap(), Some(world));
     }
 
     #[tokio::test]
